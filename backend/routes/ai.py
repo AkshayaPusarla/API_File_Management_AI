@@ -24,7 +24,16 @@ from services.document_service import (
 
 from services.document_qa_service import answer_document_question
 from services.vision_service import analyze_image
-from services.conversion_service import SUPPORTED_CONVERSIONS
+
+import uuid
+import mimetypes
+from pathlib import Path
+
+from services.merge_service import merge_files, MERGE_METADATA, SUPPORTED_MERGE_TYPES
+from services.conversion_service import (
+    SUPPORTED_CONVERSIONS,
+    convert_file
+)
 
 
 router = APIRouter(
@@ -60,6 +69,7 @@ class ImageQuestionRequest(BaseModel):
 
 class FileCommandRequest(BaseModel):
     command: str
+    selected_file_id: int | None = None
 
 
 class ConfirmFileOperationRequest(BaseModel):
@@ -236,8 +246,9 @@ def create_pending_operation(
     file_id: int,
     new_filename: str = None,
     new_description: str = None,
+    operation_data: dict = None,
 ):
-    """Create a secure, expiring confirmation token for one file operation."""
+    """Create a secure, expiring, one-time confirmation token."""
 
     token = secrets.token_urlsafe(32)
 
@@ -251,6 +262,7 @@ def create_pending_operation(
         file_id=file_id,
         new_filename=new_filename,
         new_description=new_description,
+        operation_data=operation_data,
         expires_at=datetime.utcnow() + timedelta(minutes=10),
         used=False,
     )
@@ -259,7 +271,6 @@ def create_pending_operation(
     db.commit()
 
     return token
-
 
 # =====================================================
 # DATABASE FILE STATISTICS
@@ -460,6 +471,13 @@ async def interpret_file_management_command(
 
     try:
         interpretation = await interpret_file_command(command)
+        print("\n--- FILE COMMAND DEBUG ---")
+        print("User message:", command)
+        print("Interpreted result:", interpretation)
+        print("Intent:", interpretation.get("intent"))
+        print("File ID:", interpretation.get("file_id"))
+        print("Target format:", interpretation.get("target_format"))
+        print("--------------------------\n")
 
         return {
             "success": True,
@@ -506,6 +524,172 @@ async def resolve_file_management_command(
             detail="Command cannot exceed 1000 characters."
         )
 
+    # -----------------------------------------------------
+    # Deterministic numbered-file commands
+    # -----------------------------------------------------
+    # The File Library and this endpoint both use id DESC ordering. A visible
+    # number is only a position in that ordered list; it is never a DB id.
+    # Normalize ordinal numbers:
+    # 1st -> 1, 2nd -> 2, 3rd -> 3, 4th -> 4
+    command = re.sub(
+        r"\b(\d+)(st|nd|rd|th)\b",
+        r"\1",
+        command,
+        flags=re.IGNORECASE
+    )
+
+    # Normalize ordinal words.
+    ordinal_words = {
+        "first": "1",
+        "second": "2",
+        "third": "3",
+        "fourth": "4",
+        "fifth": "5",
+        "sixth": "6",
+        "seventh": "7",
+        "eighth": "8",
+        "ninth": "9",
+        "tenth": "10"
+    }
+
+    for word, number in ordinal_words.items():
+        command = re.sub(
+            rf"\b{word}\b",
+            number,
+            command,
+            flags=re.IGNORECASE
+        )
+    action_match = re.match(r"^\s*(?:please\s+)?(delete|remove|merge|combine|convert|rename|download)\b(.*)$", command, re.I)
+    if action_match:
+        action = action_match.group(1).lower()
+        remainder = action_match.group(2)
+        number_scope = remainder
+        separator_match = None
+
+        if action in {"convert", "rename"}:
+            separator_match = re.search(
+                r"\b(?:to|into|as)\b",
+                remainder,
+                re.I
+            )
+
+        if separator_match:
+            number_scope = remainder[:separator_match.start()]
+
+        if separator_match:
+            number_scope = remainder[:separator_match.start()]
+        
+        positions = [int(value) for value in re.findall(r"(?<![A-Za-z])(?:file\s*)?#?([0-9]+)\b", number_scope, re.I)]
+        # Ignore non-numbered commands here and retain the existing AI resolver.
+        if positions:
+            if len(positions) != len(set(positions)):
+                return {
+                    "success": True, "intent": action,
+                    "message": "The same file number was provided more than once.",
+                    "matched_files": [], "requires_selection": False,
+                    "requires_confirmation": False
+                }
+
+            ordered_files = db.query(FileModel).order_by(FileModel.id.desc()).all()
+            if any(position < 1 or position > len(ordered_files) for position in positions):
+                return {
+                    "success": True, "intent": action,
+                    "message": f"A requested file number is outside the current library range (1–{len(ordered_files)}). Please refresh the library and try again.",
+                    "matched_files": [], "requires_selection": False,
+                    "requires_confirmation": False
+                }
+            selected_files = [ordered_files[position - 1] for position in positions]
+            matched = [serialize_file_match(item) for item in selected_files]
+
+            if action in {"delete", "remove"}:
+                token = create_pending_operation(
+                    db=db, operation="delete_multi", file_id=selected_files[0].id,
+                    operation_data={"file_ids": [item.id for item in selected_files]}
+                )
+                names = "\n".join(f"{i + 1}. {item.original_filename}" for i, item in enumerate(selected_files))
+                return {
+                    "success": True, "intent": "delete", "matched_files": matched,
+                    "confirmation_token": token, "requires_selection": False,
+                    "requires_confirmation": True,
+                    "message": f"Please confirm deletion of these {len(selected_files)} file(s):\n{names}"
+                }
+
+            if action in {"merge", "combine"}:
+                if len(selected_files) < 2:
+                    return {"success": True, "intent": "merge", "message": "Select at least two files to merge.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                extensions = {get_file_extension(item) for item in selected_files}
+                invalid = [item.original_filename for item in selected_files if get_file_extension(item) not in SUPPORTED_MERGE_TYPES]
+                if invalid:
+                    return {"success": True, "intent": "merge", "message": "Only PDF, DOCX and XLSX files can be merged. Unsupported: " + ", ".join(invalid), "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                if len(extensions) != 1:
+                    return {"success": True, "intent": "merge", "message": "Please select files of the same type. PDF, Word and Excel files cannot be mixed in one merge.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                missing = [item.original_filename for item in selected_files if not os.path.isfile(item.file_path)]
+                if missing:
+                    return {"success": True, "intent": "merge", "message": "Physical file not found: " + ", ".join(missing), "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                token = create_pending_operation(
+                    db=db, operation="merge", file_id=selected_files[0].id,
+                    operation_data={"file_ids": [item.id for item in selected_files]}
+                )
+                return {
+                    "success": True, "intent": "merge", "matched_files": matched,
+                    "merge_file_ids": [item.id for item in selected_files],
+                    "confirmation_token": token, "requires_selection": False,
+                    "requires_confirmation": True,
+                    "file_type": next(iter(extensions)).lstrip("."),
+                    "message": f"The numbered {next(iter(extensions)).lstrip(chr(46)).upper()} files are ready to be merged in the order shown."
+                }
+
+            if action == "convert":
+                if len(selected_files) != 1:
+                    return {"success": True, "intent": "convert", "message": "Convert one file at a time. Please provide one file number.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                target_match = re.search(
+                    r"\b(?:to|into|as|in)\s+\.?([a-zA-Z0-9]+)\b",
+                    remainder,
+                    re.I
+                )
+                if not target_match:
+                    return {"success": True, "intent": "convert", "message": "Please specify the target format, for example: convert 1 to PDF.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                target = target_match.group(1).lower()
+                if target == "jpeg": target = "jpg"
+                source = selected_files[0]
+                if f".{target}" not in SUPPORTED_CONVERSIONS.get(get_file_extension(source), []):
+                    available = SUPPORTED_CONVERSIONS.get(get_file_extension(source), [])
+                    return {"success": True, "intent": "convert", "message": f"Conversion to {target.upper()} is not supported for {source.original_filename}. Available: {', '.join(x.lstrip('.').upper() for x in available) or 'None'}.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                stem = Path(source.original_filename).stem
+                token = create_pending_operation(db=db, operation="convert", file_id=source.id, operation_data={"target_format": target})
+                return {
+                    "success": True, "intent": "convert", "matched_files": matched,
+                    "convert_file_id": source.id, "source_filename": source.original_filename,
+                    "source_extension": get_file_extension(source), "target_format": target,
+                    "preview_filename": f"{stem}_converted.{target}",
+                    "confirmation_token": token, "requires_selection": False,
+                    "requires_confirmation": True,
+                    "message": f"Ready to convert '{source.original_filename}' to {target.upper()}."
+                }
+
+            if action == "download":
+                if len(selected_files) != 1:
+                    return {"success": True, "intent": "download", "message": "Please download one file at a time by number.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                source = selected_files[0]
+                return {"success": True, "intent": "download", "matched_files": matched, "file_id": source.id, "message": f"Found '{source.original_filename}'. Your download is ready.", "requires_selection": False, "requires_confirmation": False}
+
+            if action == "rename":
+                if len(selected_files) != 1:
+                    return {"success": True, "intent": "rename", "message": "Rename one file at a time. Please provide one file number.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                new_name_match = re.search(r"\bto\s+(.+?)\s*$", remainder, re.I)
+                if not new_name_match:
+                    return {"success": True, "intent": "rename", "message": "Please provide the new filename, for example: rename 3 to Report.pdf.", "matched_files": matched, "requires_selection": False, "requires_confirmation": False}
+                new_name = new_name_match.group(1).strip().strip('"\'')
+                if not Path(new_name).suffix:
+                    new_name += Path(selected_files[0].original_filename).suffix
+                if os.path.basename(new_name) != new_name or "/" in new_name or "\\" in new_name:
+                    raise HTTPException(status_code=400, detail="Invalid filename.")
+                duplicate = db.query(FileModel).filter(FileModel.original_filename == new_name, FileModel.id != selected_files[0].id).first()
+                if duplicate:
+                    raise HTTPException(status_code=409, detail="A file with that name already exists.")
+                token = create_pending_operation(db=db, operation="rename", file_id=selected_files[0].id, new_filename=new_name)
+                return {"success": True, "intent": "rename", "matched_files": matched, "filename": selected_files[0].original_filename, "new_filename": new_name, "confirmation_token": token, "requires_selection": False, "requires_confirmation": True, "message": f"Ready to rename '{selected_files[0].original_filename}' to '{new_name}'."}
+
     try:
         # Database statistics must be calculated from actual records.
         statistics_result = build_file_statistics(db, command)
@@ -516,9 +700,135 @@ async def resolve_file_management_command(
         # Step 1: Interpret the user's command.
         interpretation = await interpret_file_command(command)
 
-        intent = interpretation["intent"]
-        filename = interpretation.get("filename")
-        query = interpretation.get("query")
+        # Read all actions returned by the AI.
+        actions = interpretation.get("actions", [])
+
+        # Backward compatibility with the old single-action response.
+        if not actions and interpretation.get("intent"):
+            actions = [{
+                "intent": interpretation.get("intent"),
+                "filename": interpretation.get("filename"),
+                "query": interpretation.get("query"),
+                "target_format": interpretation.get("target_format"),
+                "filenames": interpretation.get("filenames"),
+                "new_filename": interpretation.get("new_filename"),
+                "description": interpretation.get("description")
+            }]
+
+        if not actions:
+            return {
+                "success": True,
+                "intent": "unsupported",
+                "message": "I couldn't understand this file operation.",
+                "matched_files": [],
+                "requires_selection": False,
+                "requires_confirmation": False
+            }
+        # Process read-only document actions first. These actions do not need
+        # confirmation. A later file-changing action (for example, convert)
+        # will return its normal confirmation preview.
+        document_results = []
+        action_data = None
+        selected_file_for_command = None
+
+        # Resolve the file selected in the frontend. The selected database ID
+        # is the reliable reference when the user says "this file".
+        if request.selected_file_id is not None:
+            selected_file_for_command = (
+                db.query(FileModel)
+                .filter(FileModel.id == request.selected_file_id)
+                .first()
+            )
+            if selected_file_for_command is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="The selected file no longer exists. Please refresh the file library."
+                )
+
+        for current_action in actions:
+            current_intent = str(current_action.get("intent", "")).strip().lower()
+            if current_intent in {"extract_key_points", "extract key points", "key-points", "key points"}:
+                current_intent = "key_points"
+
+            if current_intent not in {"summarize", "summary", "key_points"}:
+                action_data = dict(current_action)
+                action_data["intent"] = current_intent
+                break
+
+            # Resolve this document action to the selected file, or to the
+            # explicitly named file if no file is selected in the UI.
+            action_filename = current_action.get("filename") or interpretation.get("filename")
+            document_file = selected_file_for_command
+
+            if document_file is not None and action_filename:
+                valid_matches = find_matching_files(db, action_filename)
+                if not any(item.id == document_file.id for item in valid_matches):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The selected file does not match the filename in the command."
+                    )
+            elif document_file is None and action_filename:
+                matches = find_matching_files(db, action_filename)
+                if len(matches) > 1:
+                    return {
+                        "success": True,
+                        "intent": current_intent,
+                        "message": "Multiple files match that filename. Please select the correct file.",
+                        "matched_files": [serialize_file_match(item) for item in matches],
+                        "requires_selection": True,
+                        "requires_confirmation": False
+                    }
+                document_file = matches[0] if matches else None
+
+            if document_file is None:
+                return {
+                    "success": True,
+                    "intent": current_intent,
+                    "message": "Please select a file or specify its filename first.",
+                    "matched_files": [],
+                    "requires_selection": True,
+                    "requires_confirmation": False
+                }
+
+            if not os.path.isfile(document_file.file_path):
+                raise HTTPException(status_code=404, detail="Physical source file not found.")
+
+            if current_intent in {"summarize", "summary"}:
+                summary_text = await summarize_document(file_path=document_file.file_path)
+                document_results.append({"intent": "summarize", "summary": summary_text})
+            else:
+                key_points_result = await extract_key_points(file_path=document_file.file_path)
+                document_results.append({"intent": "key_points", "key_points": key_points_result})
+
+        # If the command contained only read-only document actions, return them.
+        if action_data is None:
+            if not document_results:
+                action_data = dict(actions[0])
+            else:
+                result = {
+                    "success": True,
+                    "intent": "document_analysis",
+                    "matched_files": ([serialize_file_match(selected_file_for_command)]
+                                      if selected_file_for_command else []),
+                    "document_results": document_results,
+                    "requires_selection": False,
+                    "requires_confirmation": False
+                }
+                result["message"] = "\n\n".join(
+                    ("Summary:\n" + str(item["summary"])) if item["intent"] == "summarize"
+                    else ("Key points:\n" + str(item["key_points"]))
+                    for item in document_results
+                )
+                return result
+
+        intent = action_data.get("intent")
+        filename = action_data.get("filename") or interpretation.get("filename")
+        query = action_data.get("query")
+        target_format = action_data.get("target_format") or interpretation.get("target_format")
+
+        # A pronoun such as "this" refers to the file selected in the UI.
+        if not filename and selected_file_for_command is not None:
+            filename = selected_file_for_command.original_filename
 
         # Unsupported command.
         if intent == "unsupported":
@@ -539,6 +849,29 @@ async def resolve_file_management_command(
 
             if filename:
                 matched_files = find_matching_files(db, filename)
+                # If the frontend has selected a specific matching file,
+                # verify that it belongs to the original matching results.
+                if request.selected_file_id is not None:
+
+                    selected_file = next(
+                        (
+                            file for file in matched_files
+                            if file.id == request.selected_file_id
+                        ),
+                        None
+                    )
+
+                    if selected_file is None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The selected file is not part of the original "
+                                "matching results. Please search again."
+                            )
+                        )
+
+                    # Continue with only the verified file.
+                    matched_files = [selected_file]
             else:
                 matched_files = search_files_by_query(db, query)
 
@@ -595,7 +928,7 @@ async def resolve_file_management_command(
 
         if intent == "convert":
 
-            target_format = interpretation.get("target_format")
+            target_format = action_data.get("target_format") or interpretation.get("target_format")
 
             if not filename:
                 return {
@@ -621,9 +954,18 @@ async def resolve_file_management_command(
                 target_format.strip().lower().lstrip(".")
             )
 
+            if target_format == "jpeg":
+                target_format = "jpg"
+
             target_extension = f".{target_format}"
 
-            matched_files = find_matching_files(db, filename)
+            if (
+                selected_file_for_command is not None
+                and selected_file_for_command.original_filename.casefold() == filename.casefold()
+            ):
+                matched_files = [selected_file_for_command]
+            else:
+                matched_files = find_matching_files(db, filename)
 
             if not matched_files:
                 return {
@@ -696,22 +1038,35 @@ async def resolve_file_management_command(
                     "requires_confirmation": False
                 }
 
-            original_name = os.path.splitext(
+            original_name = Path(
                 selected_file.original_filename
-            )[0]
+            ).stem
 
             preview_filename = (
                 f"{original_name}_converted.{target_format}"
+            )
+
+            confirmation_token = create_pending_operation(
+                db=db,
+                operation="convert",
+                file_id=selected_file.id,
+                operation_data={
+                    "target_format": target_format
+                }
             )
 
             return {
                 "success": True,
                 "intent": "convert",
                 "message": (
-                    f"Ready to convert "
-                    f"'{selected_file.original_filename}' "
-                    f"to {target_format.upper()}."
+                    ("\n\n".join(
+                        ("Summary:\n" + str(item["summary"])) if item["intent"] == "summarize"
+                        else ("Key points:\n" + str(item["key_points"]))
+                        for item in document_results
+                    ) + "\n\n" if document_results else "")
+                    + f"Ready to convert '{selected_file.original_filename}' to {target_format.upper()}. Please confirm to continue."
                 ),
+                "document_results": document_results,
                 "matched_files": [
                     serialize_file_match(selected_file)
                 ],
@@ -720,6 +1075,8 @@ async def resolve_file_management_command(
                 "source_extension": source_extension,
                 "target_format": target_format,
                 "preview_filename": preview_filename,
+                "confirmation_token": confirmation_token,
+                "expires_in_seconds": 600,
                 "requires_selection": False,
                 "requires_confirmation": True
             }
@@ -730,7 +1087,7 @@ async def resolve_file_management_command(
 
         if intent == "merge":
 
-            requested_filenames = interpretation.get("filenames", [])
+            requested_filenames = action_data.get("filenames", interpretation.get("filenames", []))
 
             if (
                 not isinstance(requested_filenames, list)
@@ -739,7 +1096,7 @@ async def resolve_file_management_command(
                 return {
                     "success": True,
                     "intent": "merge",
-                    "message": "Please specify at least two PDF filenames to merge.",
+                    "message": "Please specify at least two PDF, DOCX or XLSX filenames of the same type to merge.",
                     "matched_files": [],
                     "requires_selection": False,
                     "requires_confirmation": False
@@ -813,13 +1170,13 @@ async def resolve_file_management_command(
 
                 selected_file = matched_files[0]
 
-                if get_file_extension(selected_file) != ".pdf":
+                if get_file_extension(selected_file) not in SUPPORTED_MERGE_TYPES:
                     return {
                         "success": True,
                         "intent": "merge",
                         "message": (
-                            f"'{selected_file.original_filename}' "
-                            "is not a PDF file. Only PDFs can be merged."
+                            f"'{selected_file.original_filename}' has an unsupported type. "
+                            "Only PDF, DOCX and XLSX files can be merged."
                         ),
                         "matched_files": [
                             serialize_file_match(file)
@@ -848,9 +1205,16 @@ async def resolve_file_management_command(
 
                 selected_files.append(selected_file)
 
-            selected_ids = [
-                file.id for file in selected_files
-            ]
+            selected_extensions = {get_file_extension(file) for file in selected_files}
+            if len(selected_extensions) != 1:
+                return {
+                    "success": True, "intent": "merge",
+                    "message": "Please select files of the same type. PDF, Word and Excel files cannot be mixed in one merge.",
+                    "matched_files": [serialize_file_match(file) for file in selected_files],
+                    "requires_selection": False, "requires_confirmation": False
+                }
+
+            selected_ids = [file.id for file in selected_files]
 
             if len(selected_ids) != len(set(selected_ids)):
                 return {
@@ -865,15 +1229,27 @@ async def resolve_file_management_command(
                     "requires_confirmation": False
                 }
 
+            confirmation_token = create_pending_operation(
+                db=db,
+                operation="merge",
+                file_id=selected_ids[0],
+                operation_data={
+                    "file_ids": selected_ids
+                }
+            )
+
             return {
                 "success": True,
                 "intent": "merge",
-                "message": "The following PDF files are ready to be merged.",
+                "file_type": next(iter(selected_extensions)).lstrip("."),
+                "message": f"The following {next(iter(selected_extensions)).lstrip(chr(46)).upper()} files are ready to be merged.",
                 "matched_files": [
                     serialize_file_match(file)
                     for file in selected_files
                 ],
                 "merge_file_ids": selected_ids,
+                "confirmation_token": confirmation_token,
+                "expires_in_seconds": 600,
                 "requires_selection": False,
                 "requires_confirmation": True
             }
@@ -936,6 +1312,29 @@ async def resolve_file_management_command(
                 filename
             )
 
+            # If the frontend has selected a duplicate, verify that the ID
+            # belongs to the files matched by the original filename.
+            # Never trust an arbitrary file ID from the client.
+            if request.selected_file_id is not None:
+                selected_file = next(
+                    (
+                        file for file in matched_files
+                        if file.id == request.selected_file_id
+                    ),
+                    None
+                )
+
+                if selected_file is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "The selected file is not part of the original "
+                            "matching results. Please search again."
+                        )
+                    )
+
+                matched_files = [selected_file]
+
             if not matched_files:
                 return {
                     "success": True,
@@ -970,7 +1369,7 @@ async def resolve_file_management_command(
 
             if intent == "rename":
 
-                new_filename = interpretation.get("new_filename")
+                new_filename = action_data.get("new_filename") or interpretation.get("new_filename")
 
                 if not new_filename:
                     raise HTTPException(
@@ -1034,7 +1433,7 @@ async def resolve_file_management_command(
 
             if intent == "update_description":
 
-                new_description = interpretation.get("description")
+                new_description = action_data.get("description") if action_data.get("description") is not None else interpretation.get("description")
 
                 if new_description is None:
                     raise HTTPException(
@@ -1191,6 +1590,312 @@ def confirm_file_management_operation(
         )
 
     db.refresh(pending)
+
+    # =====================================================
+    # CONFIRMED FILE MERGE (PDF, DOCX, XLSX)
+    # =====================================================
+
+    if pending.operation == "merge":
+        generated_path = None
+        try:
+            operation_data = pending.operation_data or {}
+            file_ids = operation_data.get("file_ids", [])
+            if (not isinstance(file_ids, list) or len(file_ids) < 2
+                or not all(isinstance(file_id, int) and not isinstance(file_id, bool) for file_id in file_ids)
+                or len(file_ids) != len(set(file_ids))):
+                raise HTTPException(status_code=400, detail="Invalid merge information.")
+
+            files = db.query(FileModel).filter(FileModel.id.in_(file_ids)).all()
+            files_by_id = {file.id: file for file in files}
+            selected_files = [files_by_id[file_id] for file_id in file_ids if file_id in files_by_id]
+            if len(selected_files) != len(file_ids):
+                raise HTTPException(status_code=404, detail="One or more selected files no longer exist.")
+
+            extensions = {get_file_extension(file) for file in selected_files}
+            if len(extensions) != 1:
+                raise HTTPException(status_code=400, detail="All files must have the same type. Mixed-format merging is not supported.")
+            extension = next(iter(extensions))
+            if extension not in SUPPORTED_MERGE_TYPES:
+                raise HTTPException(status_code=400, detail="Only PDF, DOCX and XLSX files can be merged.")
+            for selected_file in selected_files:
+                if not os.path.isfile(selected_file.file_path):
+                    raise HTTPException(status_code=404, detail=f"Physical file not found: {selected_file.original_filename}")
+
+            extension_name, content_type, description = MERGE_METADATA[extension]
+            output_dir = os.path.dirname(os.path.abspath(selected_files[0].file_path))
+            os.makedirs(output_dir, exist_ok=True)
+            unique_filename = f"{uuid.uuid4().hex}{extension}"
+            display_filename = f"merged_document_{uuid.uuid4().hex[:8]}{extension}"
+            generated_path = os.path.join(output_dir, unique_filename)
+
+            merge_files([file.file_path for file in selected_files], generated_path, extension)
+            if not os.path.isfile(generated_path):
+                raise RuntimeError("The merged output file was not generated.")
+
+            merged_file = FileModel(
+                filename=unique_filename, original_filename=display_filename,
+                file_path=generated_path, content_type=content_type,
+                file_size=os.path.getsize(generated_path), description=description
+            )
+            db.add(merged_file)
+            db.commit()
+            db.refresh(merged_file)
+            return {
+                "success": True, "operation": "merge", "merged_file": {
+                    "id": merged_file.id, "filename": merged_file.filename,
+                    "original_filename": merged_file.original_filename,
+                    "content_type": merged_file.content_type,
+                    "file_size": merged_file.file_size,
+                    "description": merged_file.description
+                },
+                "message": f"{extension_name.upper()} files merged successfully into '{merged_file.original_filename}'."
+            }
+        except HTTPException:
+            db.rollback()
+            if generated_path and os.path.isfile(generated_path): os.remove(generated_path)
+            raise
+        except Exception as error:
+            db.rollback()
+            if generated_path and os.path.isfile(generated_path): os.remove(generated_path)
+            print(f"Confirmed file merge error: {error}")
+            raise HTTPException(status_code=500, detail=f"Unable to merge the selected files: {str(error)}")
+
+    # =====================================================
+    # CONFIRMED FILE CONVERSION
+    # =====================================================
+
+    if pending.operation == "convert":
+        generated_paths = []
+        stored_paths = []
+
+        try:
+            operation_data = pending.operation_data or {}
+            target_format = operation_data.get("target_format")
+
+            if not isinstance(target_format, str) or not target_format.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Conversion format is missing."
+                )
+
+            target_format = (
+                target_format.strip().lower().lstrip(".")
+            )
+
+            if target_format == "jpeg":
+                target_format = "jpg"
+
+            target_extension = f".{target_format}"
+
+            source_file = (
+                db.query(FileModel)
+                .filter(FileModel.id == pending.file_id)
+                .first()
+            )
+
+            if source_file is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Source file no longer exists."
+                )
+
+            if not os.path.isfile(source_file.file_path):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Physical source file not found."
+                )
+
+            source_extension = get_file_extension(source_file)
+            supported_targets = SUPPORTED_CONVERSIONS.get(
+                source_extension,
+                []
+            )
+
+            if target_extension not in supported_targets:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Conversion from {source_extension} "
+                        f"to {target_extension} is not supported."
+                    )
+                )
+
+            # Use a dedicated temporary directory so conversion output names
+            # cannot overwrite files from an earlier conversion.
+            uploads_dir = os.path.dirname(
+                os.path.abspath(source_file.file_path)
+            )
+            conversion_dir = os.path.join(
+                uploads_dir,
+                f".conversion_{uuid.uuid4().hex}"
+            )
+            os.makedirs(conversion_dir, exist_ok=False)
+
+            try:
+                generated_paths = convert_file(
+                    source_path=source_file.file_path,
+                    target_extension=target_extension,
+                    output_dir=conversion_dir
+                )
+
+                if not generated_paths:
+                    raise RuntimeError(
+                        "No converted files were generated."
+                    )
+
+                source_stem = Path(
+                    source_file.original_filename
+                ).stem
+
+                converted_records = []
+
+                for index, output_path in enumerate(
+                    generated_paths,
+                    start=1
+                ):
+                    if not os.path.isfile(output_path):
+                        raise RuntimeError(
+                            "A generated conversion file could not be found."
+                        )
+
+                    output_extension = Path(
+                        output_path
+                    ).suffix.lower()
+
+                    if len(generated_paths) > 1:
+                        display_filename = (
+                            f"{source_stem}_page_{index:03d}"
+                            f"{output_extension}"
+                        )
+                    else:
+                        display_filename = (
+                            f"{source_stem}_converted"
+                            f"{output_extension}"
+                        )
+
+                    unique_filename = (
+                        f"{uuid.uuid4().hex}{output_extension}"
+                    )
+                    final_path = os.path.join(
+                        uploads_dir,
+                        unique_filename
+                    )
+
+                    os.replace(output_path, final_path)
+                    stored_paths.append(final_path)
+
+                    content_type = (
+                        mimetypes.guess_type(display_filename)[0]
+                        or "application/octet-stream"
+                    )
+
+                    converted_file = FileModel(
+                        filename=unique_filename,
+                        original_filename=display_filename,
+                        file_path=final_path,
+                        content_type=content_type,
+                        file_size=os.path.getsize(final_path),
+                        description=(
+                            f"Converted from "
+                            f"{source_file.original_filename} "
+                            f"to {output_extension.lstrip('.').upper()}"
+                        )
+                    )
+
+                    db.add(converted_file)
+                    converted_records.append(converted_file)
+
+                db.commit()
+
+                for record in converted_records:
+                    db.refresh(record)
+
+                return {
+                    "success": True,
+                    "operation": "convert",
+                    "source_file_id": source_file.id,
+                    "converted_files": [
+                        {
+                            "id": record.id,
+                            "filename": record.filename,
+                            "original_filename": record.original_filename,
+                            "content_type": record.content_type,
+                            "file_size": record.file_size,
+                            "description": record.description
+                        }
+                        for record in converted_records
+                    ],
+                    "message": (
+                        "File conversion completed successfully."
+                    )
+                }
+
+            finally:
+                # Remove the temporary conversion directory and any remaining
+                # intermediate files. Final outputs have already been moved.
+                import shutil
+                shutil.rmtree(conversion_dir, ignore_errors=True)
+
+        except HTTPException:
+            db.rollback()
+
+            for path in stored_paths:
+                if os.path.isfile(path):
+                    os.remove(path)
+
+            raise
+
+        except Exception as error:
+            db.rollback()
+
+            for path in stored_paths:
+                if os.path.isfile(path):
+                    os.remove(path)
+
+            print(f"Confirmed file conversion error: {error}")
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to convert the selected file."
+            )
+
+    if pending.operation == "delete_multi":
+        operation_data = pending.operation_data or {}
+        file_ids = operation_data.get("file_ids", [])
+        if (not isinstance(file_ids, list) or not file_ids or
+                not all(isinstance(value, int) and not isinstance(value, bool) for value in file_ids) or
+                len(file_ids) != len(set(file_ids))):
+            raise HTTPException(status_code=400, detail="Invalid multi-file deletion information.")
+        records = db.query(FileModel).filter(FileModel.id.in_(file_ids)).all()
+        by_id = {record.id: record for record in records}
+        if len(by_id) != len(file_ids):
+            raise HTTPException(status_code=404, detail="One or more selected files no longer exist. Please refresh and try again.")
+        ordered_records = [by_id[file_id] for file_id in file_ids]
+        paths = [record.file_path for record in ordered_records]
+        names = [record.original_filename for record in ordered_records]
+        try:
+            for record in ordered_records:
+                db.delete(record)
+            db.commit()
+        except Exception as error:
+            db.rollback()
+            print(f"Confirmed multi-file delete error: {error}")
+            raise HTTPException(status_code=500, detail="Unable to delete the selected files.")
+        cleanup_failed = []
+        for path in paths:
+            try:
+                if path and os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                cleanup_failed.append(os.path.basename(path))
+        return {
+            "success": True,
+            "operation": "delete_multi",
+            "deleted_file_ids": file_ids,
+            "deleted_files": names,
+            "message": (f"Successfully deleted {len(names)} file(s): " + ", ".join(names)) if not cleanup_failed else (f"Deleted {len(names)} file record(s), but some physical files could not be removed."),
+            "physical_cleanup_failures": cleanup_failed
+        }
 
     file_record = (
         db.query(FileModel)

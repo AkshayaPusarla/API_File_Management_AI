@@ -1,4 +1,3 @@
-
 import os
 import uuid
 
@@ -159,9 +158,265 @@ def upload_file(
         file.file.close()
 
 
+
 # =====================================================
-# MERGE PDF FILES
+# MULTIPLE FILE UPLOAD
 # =====================================================
+
+
+@router.post("/upload-multiple")
+def upload_multiple_files(
+    files: list[UploadFile] = File(...),
+    descriptions: list[str] = Form(default=[]),
+    db: Session = Depends(get_db)
+):
+    """Upload multiple files with individual descriptions."""
+
+    if not files:
+        raise HTTPException(
+            status_code=400,
+            detail="Select at least one file."
+        )
+
+    uploaded_files = []
+    failed_files = []
+
+    for index, upload in enumerate(files):
+
+        original_filename = os.path.basename(
+            upload.filename or ""
+        )
+
+        file_path = None
+
+        try:
+            if not original_filename:
+                raise ValueError("File name is missing.")
+
+            # Match description with its corresponding file.
+            description = (
+                descriptions[index]
+                if index < len(descriptions)
+                else ""
+            )
+
+            extension = os.path.splitext(
+                original_filename
+            )[1].lower()
+
+            unique_filename = (
+                f"{uuid.uuid4().hex}{extension}"
+            )
+
+            file_path = os.path.join(
+                UPLOAD_DIR,
+                unique_filename
+            )
+
+            total_size = 0
+
+            with open(file_path, "wb") as buffer:
+
+                while True:
+                    chunk = upload.file.read(CHUNK_SIZE)
+
+                    if not chunk:
+                        break
+
+                    total_size += len(chunk)
+
+                    if total_size > MAX_FILE_SIZE:
+                        raise ValueError(
+                            "File size exceeds the 10 MB limit."
+                        )
+
+                    buffer.write(chunk)
+
+            validate_uploaded_file(
+                file_path,
+                original_filename
+            )
+
+            saved = FileModel(
+                filename=unique_filename,
+                original_filename=original_filename,
+                file_path=file_path,
+                content_type=(
+                    upload.content_type
+                    or "application/octet-stream"
+                ),
+                file_size=os.path.getsize(file_path),
+                description=description.strip() or None
+            )
+
+            db.add(saved)
+            db.commit()
+            db.refresh(saved)
+
+            uploaded_files.append(saved)
+
+        except Exception as error:
+
+            db.rollback()
+
+            if file_path and os.path.exists(file_path):
+                os.remove(file_path)
+
+            detail = (
+                error.detail
+                if isinstance(error, HTTPException)
+                else str(error)
+            )
+
+            failed_files.append({
+                "filename": original_filename or "(unnamed file)",
+                "error": detail
+            })
+
+        finally:
+            try:
+                upload.file.close()
+            except Exception:
+                pass
+
+    return {
+        "success": len(uploaded_files) > 0,
+        "message": (
+            f"Uploaded {len(uploaded_files)} "
+            f"of {len(files)} file(s)."
+        ),
+        "uploaded_files": uploaded_files,
+        "failed_files": failed_files,
+        "uploaded_count": len(uploaded_files),
+        "failed_count": len(failed_files)
+    }
+
+
+# =====================================================
+# MERGE PDF, WORD AND EXCEL FILES
+# =====================================================
+
+from copy import copy, deepcopy
+from docx import Document
+from docx.oxml.text.paragraph import CT_P
+from docx.oxml.table import CT_Tbl
+from docx.text.paragraph import Paragraph
+from docx.table import Table
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils import get_column_letter
+
+
+def merge_word_files(file_paths: list[str], output_path: str) -> None:
+    """Append paragraphs and tables from DOCX files into one DOCX.
+
+    Text, tables and most paragraph/run formatting are retained.
+    Embedded images, charts and external relationships are not copied.
+    """
+    merged_document = Document(file_paths[0])
+
+    for source_path in file_paths[1:]:
+        source_document = Document(source_path)
+
+        # Add a page break between source documents.
+        merged_document.add_page_break()
+
+        for element in source_document.element.body:
+            if element.tag.endswith("}sectPr"):
+                continue
+
+            copied_element = deepcopy(element)
+            merged_document.element.body.insert(
+                len(merged_document.element.body) - 1,
+                copied_element
+            )
+
+    merged_document.save(output_path)
+
+
+def merge_excel_files(file_paths: list[str], output_path: str) -> None:
+    """Combine worksheets from XLSX files into one workbook.
+
+    Copies cell values, formulas, styles, dimensions, merged cells,
+    freeze panes and basic worksheet settings. Charts, images, macros,
+    external links and pivot tables are not copied.
+    """
+    output_workbook = Workbook()
+    # Remove the default empty worksheet after the first source sheet is added.
+    default_sheet = output_workbook.active
+    output_workbook.remove(default_sheet)
+
+    used_names = set()
+
+    for file_index, source_path in enumerate(file_paths, start=1):
+        source_workbook = load_workbook(
+            source_path,
+            data_only=False,
+            read_only=False
+        )
+
+        for source_sheet in source_workbook.worksheets:
+            base_name = source_sheet.title[:31]
+            new_name = base_name
+            suffix = 2
+
+            while new_name.lower() in used_names:
+                suffix_text = f"_{suffix}"
+                new_name = f"{base_name[:31-len(suffix_text)]}{suffix_text}"
+                suffix += 1
+
+            used_names.add(new_name.lower())
+            target_sheet = output_workbook.create_sheet(title=new_name)
+
+            for row in source_sheet.iter_rows():
+                for source_cell in row:
+                    target_cell = target_sheet.cell(
+                        row=source_cell.row,
+                        column=source_cell.column,
+                        value=source_cell.value
+                    )
+
+                    if source_cell.has_style:
+                        target_cell.font = copy(source_cell.font)
+                        target_cell.fill = copy(source_cell.fill)
+                        target_cell.border = copy(source_cell.border)
+                        target_cell.alignment = copy(source_cell.alignment)
+                        target_cell.number_format = source_cell.number_format
+                        target_cell.protection = copy(source_cell.protection)
+
+                    if source_cell.hyperlink:
+                        target_cell.hyperlink = copy(source_cell.hyperlink)
+                    if source_cell.comment:
+                        target_cell.comment = copy(source_cell.comment)
+
+            for merged_range in source_sheet.merged_cells.ranges:
+                target_sheet.merge_cells(str(merged_range))
+
+            for key, dimension in source_sheet.column_dimensions.items():
+                target_dimension = target_sheet.column_dimensions[key]
+                target_dimension.width = dimension.width
+                target_dimension.hidden = dimension.hidden
+                target_dimension.bestFit = dimension.bestFit
+
+            for key, dimension in source_sheet.row_dimensions.items():
+                target_dimension = target_sheet.row_dimensions[key]
+                target_dimension.height = dimension.height
+                target_dimension.hidden = dimension.hidden
+
+            target_sheet.freeze_panes = source_sheet.freeze_panes
+            target_sheet.sheet_view.showGridLines = (
+                source_sheet.sheet_view.showGridLines
+            )
+            target_sheet.sheet_properties = copy(source_sheet.sheet_properties)
+            target_sheet.sheet_format = copy(source_sheet.sheet_format)
+
+        source_workbook.close()
+
+    if not output_workbook.worksheets:
+        raise ValueError("The selected Excel files do not contain worksheets.")
+
+    output_workbook.save(output_path)
+    output_workbook.close()
+
 
 @router.post("/merge", response_model=FileResponse)
 def merge_files(
@@ -174,7 +429,7 @@ def merge_files(
         if len(file_ids) < 2:
             raise HTTPException(
                 status_code=400,
-                detail="Select at least two PDF files to merge."
+                detail="Select at least two files to merge."
             )
 
         if len(file_ids) != len(set(file_ids)):
@@ -196,83 +451,109 @@ def merge_files(
             )
 
         files_by_id = {file.id: file for file in files}
-        selected_files = [
-            files_by_id[file_id] for file_id in file_ids
+        selected_files = [files_by_id[file_id] for file_id in file_ids]
+
+        supported_extensions = {".pdf", ".docx", ".xlsx"}
+        extensions = [
+            Path(file.original_filename or file.filename).suffix.lower()
+            for file in selected_files
         ]
 
-        for file in selected_files:
-            if not file.original_filename.lower().endswith(".pdf"):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{file.original_filename} is not a PDF."
-                )
+        if any(extension not in supported_extensions for extension in extensions):
+            raise HTTPException(
+                status_code=400,
+                detail="Only PDF, DOCX and XLSX files can be merged."
+            )
 
+        if len(set(extensions)) != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Please select files of the same format."
+            )
+
+        for file in selected_files:
             if not os.path.isfile(file.file_path):
                 raise HTTPException(
                     status_code=404,
                     detail=f"Physical file not found: {file.original_filename}"
                 )
 
-        unique_filename = f"merged_{uuid.uuid4().hex}.pdf"
+        extension = extensions[0]
+        output_names = {
+            ".pdf": ("pdf", "application/pdf", "Merged PDF document"),
+            ".docx": (
+                "docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "Merged Word document"
+            ),
+            ".xlsx": (
+                "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Merged Excel workbook"
+            )
+        }
+        extension_name, content_type, description = output_names[extension]
+
+        unique_filename = f"merged_{uuid.uuid4().hex}.{extension_name}"
         original_filename = (
-            f"merged_document_{uuid.uuid4().hex[:8]}.pdf"
+            f"merged_document_{uuid.uuid4().hex[:8]}.{extension_name}"
         )
 
         os.makedirs(UPLOAD_DIR, exist_ok=True)
+        output_path = os.path.join(UPLOAD_DIR, unique_filename)
+        input_paths = [file.file_path for file in selected_files]
 
-        output_path = os.path.join(
-            UPLOAD_DIR,
-            unique_filename
-        )
+        if extension == ".pdf":
+            merge_pdf_files(
+                file_paths=input_paths,
+                output_path=output_path
+            )
+        elif extension == ".docx":
+            merge_word_files(input_paths, output_path)
+        elif extension == ".xlsx":
+            merge_excel_files(input_paths, output_path)
 
-        merge_pdf_files(
-            file_paths=[
-                file.file_path for file in selected_files
-            ],
-            output_path=output_path
-        )
+        if not os.path.isfile(output_path):
+            raise RuntimeError("The merged output file was not created.")
 
         merged_file = FileModel(
             filename=unique_filename,
             original_filename=original_filename,
             file_path=output_path,
-            content_type="application/pdf",
+            content_type=content_type,
             file_size=os.path.getsize(output_path),
-            description="Merged PDF document"
+            description=description
         )
 
         db.add(merged_file)
         db.commit()
         db.refresh(merged_file)
-
         return merged_file
 
     except HTTPException:
-        raise
-
-    except ValueError as error:
         db.rollback()
-
         if output_path and os.path.exists(output_path):
             os.remove(output_path)
+        raise
 
+    except (ValueError, OSError) as error:
+        db.rollback()
+        if output_path and os.path.exists(output_path):
+            os.remove(output_path)
         raise HTTPException(
             status_code=400,
-            detail=str(error)
-        )
+            detail=f"Unable to merge files: {str(error)}"
+        ) from error
 
     except Exception as error:
         db.rollback()
-
         if output_path and os.path.exists(output_path):
             os.remove(output_path)
-
-        print(f"PDF merge error: {error}")
-
+        print(f"File merge error: {error}")
         raise HTTPException(
             status_code=500,
-            detail="An error occurred while merging the PDF files."
-        )
+            detail="An error occurred while merging the selected files."
+        ) from error
 
 # =====================================================
 # CONVERT FILE

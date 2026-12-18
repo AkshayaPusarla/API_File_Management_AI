@@ -1,4 +1,3 @@
-
 import { useState, useEffect, useCallback } from 'react';
 import './App.css';
 
@@ -19,14 +18,19 @@ function App() {
     const [selectedCategory, setSelectedCategory] = useState('All Files');
     const [assistantExpanded, setAssistantExpanded] = useState(false);
 
+    // Keep the API's ordering as the single source of truth for file numbers.
+    // getAllFiles() should return the same id-descending order used by the backend.
     const fetchFiles = useCallback(async () => {
         try {
             const data = await getAllFiles();
-            setFiles(data);
+            const orderedFiles = Array.isArray(data) ? data : [];
+            setFiles(orderedFiles);
 
             setSelectedFile((currentFile) => {
                 if (!currentFile) return null;
-                return data.find((file) => file.id === currentFile.id) || null;
+                return orderedFiles.find(
+                    (file) => String(file.id) === String(currentFile.id)
+                ) || null;
             });
         } catch (error) {
             console.error('Error fetching files:', error);
@@ -188,6 +192,7 @@ function App() {
                 onFilesChanged={fetchFiles}
                 expanded={assistantExpanded}
                 onToggleExpand={toggleAssistant}
+                files={files}
             />
         </div>
     );

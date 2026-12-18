@@ -1,5 +1,6 @@
 import os
 import json
+import re
 
 from dotenv import load_dotenv
 from groq import AsyncGroq
@@ -22,7 +23,7 @@ client = AsyncGroq(api_key=api_key)
 # =====================================================
 
 async def generate_response(prompt: str) -> str:
-    """Send a prompt to GPT-OSS 20B through GroqCloud."""
+    """Send a prompt to GPT-OSS through GroqCloud."""
 
     try:
         completion = await client.chat.completions.create(
@@ -35,7 +36,10 @@ async def generate_response(prompt: str) -> str:
                         "Provide clear, accurate and concise answers."
                     )
                 },
-                {"role": "user", "content": prompt}
+                {
+                    "role": "user",
+                    "content": prompt
+                }
             ],
             max_completion_tokens=4096,
             reasoning_effort="low",
@@ -63,8 +67,244 @@ async def generate_response(prompt: str) -> str:
         return answer.strip()
 
     except Exception as error:
-        print(f"Groq API error: {type(error).__name__}: {error}")
+        print(
+            f"Groq API error: {type(error).__name__}: {error}"
+        )
         raise
+
+
+# =====================================================
+# FILE COMMAND CONFIGURATION
+# =====================================================
+
+ALLOWED_INTENTS = {
+    "search",
+    "list",
+    "download",
+    "rename",
+    "update_description",
+    "delete",
+    "merge",
+    "convert",
+    "summarize",
+    "key_points",
+    "unsupported"
+}
+
+ALLOWED_FORMATS = {
+    "pdf",
+    "docx",
+    "png",
+    "jpg",
+    "jpeg",
+    "txt",
+    "csv",
+    "xlsx"
+}
+
+MAX_ACTIONS = 8
+
+
+# =====================================================
+# NORMALIZATION HELPERS
+# =====================================================
+
+def normalize_string(value, field):
+    """Validate and normalize optional string fields."""
+
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Invalid value returned for {field}."
+        )
+
+    value = value.strip()
+
+    if not value:
+        return None
+
+    if field == "target_format":
+        return value.lstrip(".").lower()
+
+    return value
+
+
+def normalize_file_id(value):
+    """Validate an optional numeric file ID."""
+
+    if value is None:
+        return None
+
+    try:
+        file_id = int(value)
+    except (ValueError, TypeError):
+        raise ValueError("AI returned an invalid file ID.")
+
+    if file_id <= 0:
+        raise ValueError(
+            "File ID must be a positive integer."
+        )
+
+    return file_id
+
+
+def normalize_filenames(value):
+    """Validate and normalize the filenames list."""
+
+    if value is None:
+        return []
+
+    if not isinstance(value, list):
+        raise ValueError(
+            "AI must return filenames as a list."
+        )
+
+    filenames = []
+
+    for name in value:
+        if not isinstance(name, str):
+            raise ValueError(
+                "Every filename must be a string."
+            )
+
+        name = name.strip()
+
+        if name:
+            filenames.append(name)
+
+    normalized_names = [
+        name.casefold() for name in filenames
+    ]
+
+    if len(normalized_names) != len(set(normalized_names)):
+        raise ValueError(
+            "Duplicate filenames were returned for merging."
+        )
+
+    return filenames
+
+
+# =====================================================
+# SINGLE ACTION NORMALIZATION
+# =====================================================
+
+def normalize_action(action):
+    """Validate one interpreted file operation."""
+
+    if not isinstance(action, dict):
+        raise ValueError(
+            "Each action must be a JSON object."
+        )
+
+    intent = action.get("intent")
+
+    if intent not in ALLOWED_INTENTS:
+        raise ValueError(
+            f"Unsupported action returned by AI: {intent}"
+        )
+
+    normalized = {
+        "intent": intent,
+        "file_id": normalize_file_id(
+            action.get("file_id")
+        ),
+        "filename": normalize_string(
+            action.get("filename"),
+            "filename"
+        ),
+        "new_filename": normalize_string(
+            action.get("new_filename"),
+            "new_filename"
+        ),
+        "description": normalize_string(
+            action.get("description"),
+            "description"
+        ),
+        "query": normalize_string(
+            action.get("query"),
+            "query"
+        ),
+        "filenames": normalize_filenames(
+            action.get("filenames", [])
+        ),
+        "target_format": normalize_string(
+            action.get("target_format"),
+            "target_format"
+        )
+    }
+
+    # -------------------------------------------------
+    # CONVERSION VALIDATION
+    # -------------------------------------------------
+
+    if intent == "convert":
+
+        target = normalized["target_format"]
+
+        if (
+            not normalized["filename"]
+            and normalized["file_id"] is None
+        ):
+            raise ValueError(
+                "A source filename or file ID is required for conversion."
+            )
+
+        if target not in ALLOWED_FORMATS:
+            raise ValueError(
+                "AI returned an unsupported conversion format."
+            )
+
+    # -------------------------------------------------
+    # MERGE VALIDATION
+    # -------------------------------------------------
+
+    if intent == "merge":
+
+        if len(normalized["filenames"]) < 2:
+            raise ValueError(
+                "At least two filenames of the same supported type (PDF, DOCX or XLSX) are required for merging."
+            )
+
+    # -------------------------------------------------
+    # RENAME VALIDATION
+    # -------------------------------------------------
+
+    if intent == "rename":
+
+        if not normalized["filename"]:
+            raise ValueError(
+                "A source filename is required for renaming."
+            )
+
+        if not normalized["new_filename"]:
+            raise ValueError(
+                "A new filename is required for renaming."
+            )
+
+    # -------------------------------------------------
+    # DESCRIPTION UPDATE VALIDATION
+    # -------------------------------------------------
+
+    if intent == "update_description":
+
+        if not normalized["filename"]:
+            raise ValueError(
+                "A filename is required for description updates."
+            )
+
+        if normalized["description"] is None:
+            raise ValueError(
+                "A new description is required."
+            )
+
+        if len(normalized["description"]) > 500:
+            raise ValueError(
+                "Description cannot exceed 500 characters."
+            )
+
+    return normalized
 
 
 # =====================================================
@@ -73,197 +313,338 @@ async def generate_response(prompt: str) -> str:
 
 async def interpret_file_command(command: str) -> dict:
     """
-    Interpret natural-language file management commands.
+    Interpret natural-language file commands.
 
-    Supported operations:
-    search, list, download, rename, update_description, delete,
-    merge, convert, unsupported.
+    Supports both single-action and multi-action requests.
+
+    Actions:
+    search, list, download, rename, update_description,
+    delete, merge, convert, summarize, key_points,
+    unsupported.
     """
 
     if not command or not command.strip():
         raise ValueError("Command cannot be empty.")
 
     prompt = f"""
-You are an AI assistant for a document management system.
+You are the AI command interpreter for FileFlow AI,
+a document management and analysis system.
 
-Understand the user's file-management request and return one JSON object.
+Your task is to understand the user's complete request
+and convert it into an ordered list of actions.
 
 USER COMMAND:
 {command}
 
-SUPPORTED INTENTS:
+IMPORTANT MULTI-ACTION RULES:
 
-1. search: Find files using filename, keyword or description.
-2. list: List uploaded files or files matching a condition.
-3. download: Download a specific file.
-4. rename: Rename an existing file.
-5. update_description: Update a file description.
-6. delete: Delete an existing file.
-7. merge: Merge two or more existing PDF files into one PDF.
-8. convert: Convert one existing file to a supported target format.
-9. unsupported: The request is not a supported file operation.
+1. Identify EVERY action requested by the user.
+2. Preserve the exact order in which the user requested them.
+3. Do not stop after identifying the first action.
+4. Do not combine separate actions into one action.
+5. Do not invent filenames, descriptions, IDs or formats.
+6. Use the same source filename for subsequent actions
+   when the user clearly refers to the same document.
+7. Interpret references such as:
+   - this file
+   - that document
+   - the same file
+   - it
+   using the filename explicitly provided in the command.
+8. If a selected file is referred to without a filename,
+   leave filename and file_id null. The backend can use
+   the currently selected file context.
+9. Return one action for each distinct operation.
+10. Maximum number of actions: 8.
 
-IMPORTANT SEARCH AND LIST RULES:
-- "Show all files", "list all files", and "what files are uploaded"
-  mean intent "list" and query null.
-- "Find files containing probation" means intent "search" and query
-  should contain only the useful keyword "probation".
-- "Find my PDF files" means intent "search" and query "pdf".
-- Do not include command words such as find, search, show, list, get,
-  uploaded, files, file, my, or all in the query.
-- Do not invent a filename or keyword.
+SUPPORTED ACTIONS:
+
+1. search
+   Find files using a filename, keyword or description.
+
+2. list
+   List uploaded files or files matching a condition.
+
+3. download
+   Download an existing file.
+
+4. rename
+   Rename an existing file.
+
+5. update_description
+   Update an existing file description.
+
+6. delete
+   Delete an existing file.
+
+7. merge
+   Merge two or more files of the same type: PDF, DOCX or XLSX.
+
+8. convert
+   Convert an existing file to a supported format.
+
+9. summarize
+   Summarize the contents of an existing document or image.
+
+10. key_points
+    Extract important points from an existing document or image.
+
+11. unsupported
+    Use when the request is not supported or cannot be interpreted.
+
+SEARCH AND LIST RULES:
+
+- "Show all files" means list with query null.
+- "Find files containing probation" means search with query "probation".
+- "Find my PDF files" means search with query "pdf".
+- Do not include words like find, search, show, list, files,
+  file, uploaded, my or all in the search query.
 - Do not use search/list to answer questions about one selected document.
 
-SUPPORTED CONVERSION MATRIX (SOURCE -> TARGET):
-- PDF -> DOCX, PNG, JPG, TXT
-- DOCX -> PDF, TXT
-- XLSX -> CSV, PDF
-- CSV -> XLSX
-- PNG -> JPG, PDF
-- JPG -> PNG, PDF
-- JPEG -> PNG, PDF
+CONVERSION MATRIX:
 
-CONVERSION INSTRUCTIONS:
-- Recognize phrases such as convert, change, transform, export, save as,
-  turn into, make it a PDF/Word/Excel/CSV/image/text file.
-- Return intent "convert" only when the user clearly requests conversion.
-- Extract the exact source filename into "filename".
-- Extract only the requested destination format into "target_format".
-- target_format must be one of: pdf, docx, png, jpg, jpeg, txt, csv, xlsx.
-- If the user says "Word", use docx. If "Excel", use xlsx.
-- If the user says "JPEG", use jpg unless they explicitly need the .jpeg extension.
-- Do not invent a filename.
-- Do not treat the output filename as the source filename.
-- If the source file or target format is unclear, use intent "unsupported".
-- The backend will validate whether the source-to-target pair is supported.
+PDF -> DOCX, PNG, JPG, TXT
+DOCX -> PDF, TXT
+XLSX -> CSV, PDF
+CSV -> XLSX
+PNG -> JPG, PDF
+JPG -> PNG, PDF
+JPEG -> PNG, PDF
 
-MERGE INSTRUCTIONS:
-- Recognize merge, combine, join, or put together for multiple existing PDF files.
-- Extract every explicitly mentioned input filename into "filenames".
-- Preserve the order in which filenames appear.
-- Do not invent filenames or include the output filename.
-- At least two input filenames are required; otherwise use "unsupported".
+CONVERSION RULES:
 
-GENERAL RULES:
-- Extract filenames exactly as provided.
-- Return only valid JSON, with no Markdown or explanation.
-- Use null for fields that do not apply and [] for filenames when not merging.
+- Recognize convert, change, transform, export, save as,
+  turn into and make it a.
+- Extract source filename if explicitly mentioned.
+- Extract numeric ID only when explicitly identified as a database ID.
+- Do not confuse a visible file position with a database ID.
+- Word means docx.
+- Excel means xlsx.
+- JPEG means jpg unless .jpeg is explicitly requested.
+- Supported targets: pdf, docx, png, jpg, jpeg, txt, csv, xlsx.
+- Do not invent a source filename or target format.
 
-RETURN THIS EXACT JSON STRUCTURE:
+SUMMARIZATION RULES:
+
+- Recognize summarize, summarise, provide a summary,
+  give an overview and summarize this document.
+- Use intent "summarize".
+- Extract the source filename if explicitly mentioned.
+- If the user requests summary followed by another action,
+  create separate actions in the requested order.
+
+KEY POINT RULES:
+
+- Recognize extract key points, important points,
+  main points, highlights and key takeaways.
+- Use intent "key_points".
+- Extract the source filename if explicitly mentioned.
+
+MERGE RULES:
+
+- Recognize merge, combine, join and put together.
+- Extract all explicitly mentioned input filenames.
+- Preserve filename order.
+- At least two filenames are required. All input files must have the same supported extension: .pdf, .docx or .xlsx.
+- Do not include an output filename in the input filenames list.
+
+RENAME RULES:
+
+- Extract the original filename.
+- Extract the requested new filename.
+- Do not confuse the source filename with the new filename.
+
+DESCRIPTION RULES:
+
+- Extract the source filename.
+- Extract the complete new description.
+
+EXAMPLES:
+
+User:
+"Summarize report.pdf, extract its key points,
+and convert it to DOCX."
+
+Return three actions:
+1. summarize report.pdf
+2. key_points report.pdf
+3. convert report.pdf to docx
+
+User:
+"Convert report.pdf to DOCX."
+
+Return one convert action.
+
+User:
+"Summarize my document and give me its key points."
+
+Return two actions:
+1. summarize
+2. key_points
+
+User:
+"Find all PDF files and download report.pdf."
+
+Return two actions:
+1. search with query pdf
+2. download report.pdf
+
+User:
+"Merge report1.pdf and report2.pdf."
+
+Return one merge action with both filenames.
+
+User:
+"Delete report.pdf."
+
+Return one delete action.
+
+SAFETY RULES:
+
+- Never assume the user has confirmed a destructive operation.
+- Delete, rename, merge, convert and description updates
+  must remain subject to backend confirmation.
+- The interpreter only identifies the requested operations.
+- It must never claim that an operation has already been completed.
+
+OUTPUT RULES:
+
+Return ONLY valid JSON.
+Do not include Markdown.
+Do not include explanations.
+Do not include text outside the JSON object.
+
+RETURN THIS EXACT STRUCTURE:
+
 {{
-  "intent": "search | list | download | rename | update_description | delete | merge | convert | unsupported",
-  "filename": null,
-  "new_filename": null,
-  "description": null,
-  "query": null,
-  "filenames": [],
-  "target_format": null
+    "actions": [
+        {{
+            "intent": "summarize",
+            "file_id": null,
+            "filename": "report.pdf",
+            "new_filename": null,
+            "description": null,
+            "query": null,
+            "filenames": [],
+            "target_format": null
+        }}
+    ]
 }}
 """
 
     response = await generate_response(prompt)
 
     if not response:
-        raise ValueError("AI returned an empty response.")
+        raise ValueError(
+            "AI returned an empty response."
+        )
 
     response = response.strip()
 
+    # -------------------------------------------------
+    # REMOVE MARKDOWN CODE FENCES
+    # -------------------------------------------------
+
     if response.startswith("```"):
+
         response = response.split("\n", 1)[-1]
+
         if response.endswith("```"):
             response = response[:-3].strip()
+
         if response.lower().startswith("json"):
             response = response[4:].strip()
 
+    # -------------------------------------------------
+    # PARSE JSON
+    # -------------------------------------------------
+
     try:
         result = json.loads(response)
+
     except json.JSONDecodeError as error:
         raise ValueError(
             "AI returned an invalid JSON response."
         ) from error
 
     if not isinstance(result, dict):
-        raise ValueError("AI response must be a JSON object.")
+        raise ValueError(
+            "AI response must be a JSON object."
+        )
 
-    allowed_intents = {
-        "search", "list", "download", "rename",
-        "update_description", "delete", "merge",
-        "convert", "unsupported"
-    }
+    # -------------------------------------------------
+    # BACKWARD COMPATIBILITY
+    # -------------------------------------------------
+    # Older responses used a single top-level intent.
+    # Convert those responses into the new actions format.
 
-    intent = result.get("intent")
-    if intent not in allowed_intents:
-        raise ValueError("AI returned an unsupported intent.")
+    raw_actions = result.get("actions")
+
+    if raw_actions is None:
+
+        if "intent" not in result:
+            raise ValueError(
+                "AI response does not contain any actions."
+            )
+
+        raw_actions = [result]
+
+    if not isinstance(raw_actions, list):
+        raise ValueError(
+            "AI actions must be returned as a list."
+        )
+
+    if not raw_actions:
+        raise ValueError(
+            "AI did not identify any actions."
+        )
+
+    if len(raw_actions) > MAX_ACTIONS:
+        raise ValueError(
+            f"A maximum of {MAX_ACTIONS} actions is allowed."
+        )
+
+    # -------------------------------------------------
+    # NORMALIZE ALL ACTIONS
+    # -------------------------------------------------
+
+    actions = [
+        normalize_action(action)
+        for action in raw_actions
+    ]
+
+    # -------------------------------------------------
+    # TOP-LEVEL BACKWARD COMPATIBILITY
+    # -------------------------------------------------
+    # Existing backend code reads:
+    # interpretation["intent"]
+    # interpretation["filename"]
+    # interpretation["target_format"]
+    #
+    # Mirror the first action into those fields.
+    # The updated backend will use the full actions list.
+
+    first_action = actions[0]
 
     normalized_result = {
-        "intent": intent,
-        "filename": result.get("filename"),
-        "new_filename": result.get("new_filename"),
-        "description": result.get("description"),
-        "query": result.get("query"),
-        "filenames": result.get("filenames", []),
-        "target_format": result.get("target_format")
+        **first_action,
+        "actions": actions
     }
 
-    for field in [
-        "filename", "new_filename", "description",
-        "query", "target_format"
-    ]:
-        value = normalized_result[field]
+    print("\n--- FILE COMMAND INTERPRETATION ---")
+    print("Original command:", command)
+    print("Number of actions:", len(actions))
 
-        if value is not None and not isinstance(value, str):
-            raise ValueError(f"Invalid value returned for {field}.")
+    for index, action in enumerate(actions, start=1):
+        print(
+            f"Action {index}:",
+            action["intent"],
+            "| Filename:",
+            action["filename"],
+            "| Target:",
+            action["target_format"]
+        )
 
-        if isinstance(value, str):
-            normalized_result[field] = (
-                value.strip().lstrip(".").lower()
-                if field == "target_format"
-                else (value.strip() or None)
-            )
-
-    if intent == "merge":
-        filenames = normalized_result["filenames"]
-
-        if not isinstance(filenames, list):
-            raise ValueError("AI must return filenames as a list.")
-
-        filenames = [
-            name.strip()
-            for name in filenames
-            if isinstance(name, str) and name.strip()
-        ]
-
-        if len(filenames) < 2:
-            normalized_result["intent"] = "unsupported"
-            normalized_result["filenames"] = []
-            return normalized_result
-
-        normalized_names = [
-            name.casefold() for name in filenames
-        ]
-
-        if len(normalized_names) != len(set(normalized_names)):
-            raise ValueError(
-                "Duplicate filenames were returned for merging."
-            )
-
-        normalized_result["filenames"] = filenames
-    else:
-        normalized_result["filenames"] = []
-
-    if intent == "convert":
-        allowed_targets = {
-            "pdf", "docx", "png", "jpg", "jpeg",
-            "txt", "csv", "xlsx"
-        }
-
-        target = normalized_result["target_format"]
-
-        if (
-            not normalized_result["filename"]
-            or target not in allowed_targets
-        ):
-            normalized_result["intent"] = "unsupported"
-            normalized_result["target_format"] = None
+    print("-----------------------------------\n")
 
     return normalized_result

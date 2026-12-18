@@ -1,0 +1,220 @@
+
+.file-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 20px;
+    width: 100%;
+    padding: 18px 20px;
+    background: #ffffff;
+    border: 1px solid #e8eaf0;
+    border-radius: 12px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.file-card:hover {
+    border-color: #c7c5ff;
+    box-shadow: 0 3px 12px rgba(79, 70, 229, 0.06);
+}
+
+.file-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.file-name {
+    margin: 0 0 7px;
+    color: #20243a;
+    font-size: 14px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+}
+
+.file-meta {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 12px;
+    color: #81879a;
+    font-size: 12px;
+}
+
+/* =========================================
+   DESCRIPTION DISPLAY
+========================================= */
+
+.file-description-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.file-description {
+    margin: 0;
+    color: #697187;
+    font-size: 13px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+
+/* =========================================
+   DESCRIPTION EDITOR
+========================================= */
+
+.description-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    max-width: 480px;
+    margin-top: 12px;
+    padding: 15px;
+    background: #fafaff;
+    border: 1px solid #e5e3ff;
+    border-radius: 10px;
+}
+
+.description-label {
+    color: #34364a;
+    font-size: 12px;
+    font-weight: 650;
+}
+
+.description-input {
+    width: 100%;
+    min-height: 76px;
+    padding: 11px 12px;
+    border: 1px solid #dfe1ea;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #303449;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    resize: vertical;
+    outline: none;
+    box-sizing: border-box;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.description-input:focus {
+    border-color: #8176ed;
+    box-shadow: 0 0 0 3px rgba(129, 118, 237, 0.12);
+}
+
+.description-input::placeholder {
+    color: #a4a7b5;
+}
+
+/* =========================================
+   SAVE / CANCEL BUTTONS
+========================================= */
+
+.description-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 9px;
+}
+
+.description-actions button {
+    padding: 8px 14px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.description-save-btn {
+    border: 1px solid #6659dc;
+    background: #6659dc;
+    color: #ffffff;
+}
+
+.description-save-btn:hover {
+    background: #5145c5;
+}
+
+.description-cancel-btn {
+    border: 1px solid #e0e2e9;
+    background: #ffffff;
+    color: #646b7c;
+}
+
+.description-cancel-btn:hover {
+    background: #f1f2f6;
+}
+
+/* =========================================
+   FILE ACTION BUTTONS
+========================================= */
+
+.file-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+}
+
+.file-action-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #778096;
+    font-size: 17px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.file-action-btn:hover {
+    background: #f0efff;
+    color: #6558d9;
+}
+
+.delete-action-btn:hover {
+    background: #fff0f0;
+    color: #dc4545;
+}
+
+.file-action-btn:disabled,
+.description-actions button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+/* =========================================
+   ERROR MESSAGE
+========================================= */
+
+.file-action-error {
+    margin: 10px 0 0;
+    color: #d14343;
+    font-size: 12px;
+}
+
+/* =========================================
+   RESPONSIVE DESIGN
+========================================= */
+
+@media (max-width: 600px) {
+    .file-card {
+        flex-direction: column;
+        gap: 12px;
+        padding: 14px;
+    }
+
+    .file-actions {
+        align-self: flex-end;
+    }
+
+    .description-editor {
+        max-width: 100%;
+    }
+}

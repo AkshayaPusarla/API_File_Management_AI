@@ -1,5 +1,7 @@
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+
+import './FileDetails.css';
 
 import {
     downloadFile,
@@ -12,8 +14,13 @@ function FileDetails({ file, onUpdateSuccess }) {
     const [description, setDescription] = useState(
         file.description || ''
     );
+    const [saving, setSaving] = useState(false);
+    const [downloading, setDownloading] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [error, setError] = useState('');
 
-    const filename = file.original_filename || file.filename || 'Unnamed file';
+    const filename =
+        file.original_filename || file.filename || 'Unnamed file';
 
     const fileSize = ((file.file_size || 0) / 1024).toFixed(2);
 
@@ -21,11 +28,19 @@ function FileDetails({ file, onUpdateSuccess }) {
         ? filename.split('.').pop().toUpperCase()
         : 'FILE';
 
+    // Sync description when the file data is refreshed.
+    useEffect(() => {
+        setDescription(file.description || '');
+    }, [file.description]);
+
     // Download file
     const handleDownload = async (event) => {
         event.stopPropagation();
 
         try {
+            setDownloading(true);
+            setError('');
+
             const blob = await downloadFile(file.id);
             const url = window.URL.createObjectURL(blob);
 
@@ -37,26 +52,52 @@ function FileDetails({ file, onUpdateSuccess }) {
             link.click();
             document.body.removeChild(link);
 
-            window.URL.revokeObjectURL(url);
+            window.setTimeout(
+                () => window.URL.revokeObjectURL(url),
+                1000
+            );
+
         } catch (error) {
             console.error('Download error:', error);
-            alert('Unable to download file');
+            setError('Unable to download this file.');
+        } finally {
+            setDownloading(false);
         }
     };
 
-    // Update file description
+    // Update description
     const handleUpdate = async (event) => {
         event.stopPropagation();
 
+        if (saving) return;
+
         try {
-            await updateFile(file.id, description);
+            setSaving(true);
+            setError('');
+
+            await updateFile(file.id, description.trim());
 
             setIsEditing(false);
-            await onUpdateSuccess();
+
+            if (onUpdateSuccess) {
+                await onUpdateSuccess();
+            }
+
         } catch (error) {
             console.error('Update error:', error);
-            alert(error.message);
+            setError(error.message || 'Unable to update description.');
+        } finally {
+            setSaving(false);
         }
+    };
+
+    // Cancel description editing
+    const handleCancel = (event) => {
+        event.stopPropagation();
+
+        setDescription(file.description || '');
+        setIsEditing(false);
+        setError('');
     };
 
     // Delete file
@@ -70,13 +111,20 @@ function FileDetails({ file, onUpdateSuccess }) {
         if (!confirmed) return;
 
         try {
+            setDeleting(true);
+            setError('');
+
             await deleteFile(file.id);
 
-            alert('File deleted successfully!');
-            await onUpdateSuccess();
+            if (onUpdateSuccess) {
+                await onUpdateSuccess();
+            }
+
         } catch (error) {
             console.error('Delete error:', error);
-            alert(error.message);
+            setError(error.message || 'Unable to delete file.');
+        } finally {
+            setDeleting(false);
         }
     };
 
@@ -84,69 +132,124 @@ function FileDetails({ file, onUpdateSuccess }) {
         <div className="file-card">
 
             {/* File information */}
-            <div>
-                <h4>{filename}</h4>
+            <div className="file-info">
 
-                <p>{fileType} · {fileSize} KB</p>
+                <h4 className="file-name" title={filename}>
+                    {filename}
+                </h4>
 
+                <p className="file-meta">
+                    {fileType}
+                    <span>·</span>
+                    {fileSize} KB
+                </p>
+
+                {/* Description editor */}
                 {isEditing ? (
-                    <div onClick={(event) => event.stopPropagation()}>
-                        <input
-                            type="text"
+
+                    <div className="description-editor">
+
+                        <label className="description-label">
+                            File description
+                        </label>
+
+                        <textarea
+                            className="description-input"
                             value={description}
                             onChange={(event) =>
                                 setDescription(event.target.value)
                             }
-                            placeholder="Enter description"
+                            placeholder="Add a description for this file..."
+                            rows={3}
+                            autoFocus
+                            disabled={saving}
+                            onClick={(event) => event.stopPropagation()}
                         />
 
-                        <button onClick={handleUpdate}>
-                            Save
-                        </button>
+                        <div className="description-actions">
 
-                        <button
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                setDescription(file.description || '');
-                                setIsEditing(false);
-                            }}
-                        >
-                            Cancel
-                        </button>
+                            <button
+                                type="button"
+                                className="description-save-btn"
+                                onClick={handleUpdate}
+                                disabled={saving}
+                            >
+                                {saving ? 'Saving...' : 'Save changes'}
+                            </button>
+
+                            <button
+                                type="button"
+                                className="description-cancel-btn"
+                                onClick={handleCancel}
+                                disabled={saving}
+                            >
+                                Cancel
+                            </button>
+
+                        </div>
+
                     </div>
+
                 ) : (
-                    <p>{file.description || 'No description'}</p>
+
+                    <div className="file-description-row">
+
+                        <p className="file-description">
+                            {file.description?.trim()
+                                ? file.description
+                                : 'No description available'}
+                        </p>
+
+                    </div>
+
                 )}
+
+                {error && (
+                    <p className="file-action-error">
+                        {error}
+                    </p>
+                )}
+
             </div>
 
             {/* File management actions */}
-            <div
-                className="file-actions"
-                onClick={(event) => event.stopPropagation()}
-            >
+            <div className="file-actions">
+
                 <button
+                    type="button"
+                    className="file-action-btn"
                     title="Download"
                     onClick={handleDownload}
+                    disabled={downloading || deleting}
                 >
-                    ↓
+                    {downloading ? '...' : '↓'}
                 </button>
 
                 <button
-                    title="Edit"
-                    onClick={() => {
+                    type="button"
+                    className="file-action-btn"
+                    title="Edit description"
+                    onClick={(event) => {
+                        event.stopPropagation();
                         setDescription(file.description || '');
                         setIsEditing(true);
+                        setError('');
                     }}
+                    disabled={deleting}
                 >
                     ✎
                 </button>
 
                 <button
-                    title="Delete"
+                    type="button"
+                    className="file-action-btn delete-action-btn"
+                    title="Delete file"
                     onClick={handleDelete}
+                    disabled={deleting || downloading}
                 >
-                    🗑
+                    {deleting ? '...' : '🗑'}
                 </button>
+
             </div>
 
         </div>

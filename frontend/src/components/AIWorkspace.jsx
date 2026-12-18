@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 
+import './AIWorkspace.css';
+
 import {
     summarizeFile,
     getKeyPoints,
@@ -8,9 +10,7 @@ import {
     analyzeImage,
     resolveFileCommand,
     confirmFileOperation,
-    downloadFileToDevice,
-    mergeFiles,
-    convertFile
+    downloadFileToDevice
 } from '../services/fileService';
 
 
@@ -19,7 +19,8 @@ function AIWorkspace({
     onClearSelection,
     onFilesChanged,
     expanded,
-    onToggleExpand
+    onToggleExpand,
+    files = []
 }) {
     const [activeFile, setActiveFile] = useState(selectedFile || null);
     const [message, setMessage] = useState('');
@@ -28,13 +29,15 @@ function AIWorkspace({
     const [error, setError] = useState('');
     const [pendingOperation, setPendingOperation] = useState(null);
 
+    const [pendingSelection, setPendingSelection] = useState(null);
+
     const chatEndRef = useRef(null);
+    const lastReferencedFilesRef = useRef([]);
+
 
     // Update active context when a file is selected.
     useEffect(() => {
-        if (selectedFile) {
-            setActiveFile(selectedFile);
-        }
+        setActiveFile(selectedFile || null);
     }, [selectedFile]);
 
     // Scroll to the latest chat message.
@@ -93,6 +96,84 @@ function AIWorkspace({
     };
 
     const getFileId = (file) => file?.id || file?.file_id;
+
+
+    // Resolve a user's duplicate-file choice using an ordinal or description.
+    const resolvePendingFileSelection = (text, files = []) => {
+        const normalized = text.trim().toLowerCase().replace(/[.!?]+$/, '');
+
+        const ordinalMatch = normalized.match(
+            /^(?:(?:use|select|choose)\s+)?(?:the\s+)?(1st|first|one|2nd|second|two)(?:\s+(?:one|file))?$/
+        );
+
+        if (ordinalMatch) {
+            const ordinal = ordinalMatch[1];
+            const index = ['1st', 'first', 'one'].includes(ordinal) ? 0 : 1;
+            return files[index]
+                ? { selectedFile: files[index] }
+                : { message: `There is no matching file in position ${index + 1}.` };
+        }
+
+        // The UI displays this fallback when description is null or blank.
+        // Treat the fallback phrase as a request for a file with no description.
+        const asksForMissingDescription =
+            /\bno\s+description\s+(?:available|provided|set)\b/i.test(normalized);
+
+        if (asksForMissingDescription) {
+            const matches = files.filter(
+                (file) => !String(file?.description ?? '').trim()
+            );
+
+            if (matches.length === 1) return { selectedFile: matches[0] };
+            if (matches.length > 1) {
+                return {
+                    message: 'More than one matching file has no description. Please select it by its number.'
+                };
+            }
+
+            return {
+                message: 'None of the matching files has an empty description.'
+            };
+        }
+
+        if (/\b(description|described|having description|with description)\b/i.test(normalized)) {
+            const ignored = new Set([
+                'select', 'choose', 'use', 'the', 'a', 'an', 'file', 'having',
+                'with', 'description', 'described', 'whose', 'that', 'which',
+                'has', 'is', 'for', 'of', 'please'
+            ]);
+            const terms = normalized
+                .replace(/\b(select|choose|use|the|file|having|with|description|described|whose|that|which|has|is|for|of|please)\b/g, ' ')
+                .match(/[a-z0-9]+/g) || [];
+            const keywords = [...new Set(terms.filter((term) => !ignored.has(term)))];
+
+            if (keywords.length === 0) {
+                return {
+                    message: 'Please mention a word or phrase from the file description so I can identify the correct file.'
+                };
+            }
+
+            const matches = files.filter((file) => {
+                const description = String(file?.description || '').toLowerCase();
+                return keywords.every((word) => description.includes(word));
+            });
+
+            if (matches.length === 1) return { selectedFile: matches[0] };
+            if (matches.length > 1) {
+                return {
+                    message: 'More than one file matches that description. Please provide a more specific phrase.'
+                };
+            }
+
+            return {
+                message: 'I could not find a file with that description. Please try a phrase that appears in one of the descriptions.'
+            };
+        }
+
+        return {
+            message: `Please choose one of the ${files.length} matching files. You can say "Select 1st one", "Use the second one", or identify a file by its description.`
+        };
+    };
 
     // =====================================================
     // IMAGE ACTIONS
@@ -263,14 +344,18 @@ function AIWorkspace({
     // =====================================================
 
     const handleSearchResults = (result) => {
-        const files = result.matched_files || [];
+        const resultFiles = result.matched_files || [];
+        lastReferencedFilesRef.current = resultFiles;
 
         // Search/list results are separate from the active document context.
         // A file becomes active only after the user explicitly selects it.
 
-        const fileList = files.map((file) => ({
+        const fileList = resultFiles.map((file) => ({
             id: getFileId(file),
             filename: getDisplayFilename(file),
+            number: files.findIndex((candidate) =>
+                Number(getFileId(candidate)) === Number(getFileId(file))
+            ) + 1,
             file
         }));
 
@@ -288,32 +373,116 @@ function AIWorkspace({
     // AI FILE COMMANDS
     // =====================================================
 
-    const handleFileCommand = async (userMessage) => {
-
-        // Support commands such as:
-        // "Convert this file to PDF"
-        // when a file is already selected.
+    const handleFileCommand = async (userMessage, selectedFileId = null) => {
         let command = userMessage;
 
+        // Use the explicitly supplied file ID, or fall back to the active file.
+        // This ensures commands such as "convert this to PDF" carry the
+        // selected file's database ID to the backend.
+        const effectiveSelectedFileId =
+            selectedFileId ?? (activeFile ? getFileId(activeFile) : null);
+
+        // Recognize "this" or "that" on its own, as well as phrases such as
+        // "this file", "that document", and "this image".
         const refersToActiveFile =
-            /\b(this file|this document|this image|that file|that document|that image)\b/i
+            /\b(this|that)(?:\s+(?:file|document|image))?\b/i
                 .test(userMessage);
 
         if (activeFile && refersToActiveFile) {
             command = `${userMessage}. The selected file is "${getDisplayFilename(activeFile)}".`;
         }
 
-        const result = await resolveFileCommand(command);
+        // Resolve follow-up references such as "delete the second one"
+        // against the most recent file results.
+        const pronounFollowUp =
+            /\b(both of them|both|the first one|first one|the second one|second one|the last one|last one|it|that one)\b/i
+                .test(command);
+
+        if (pronounFollowUp && lastReferencedFilesRef.current.length) {
+            const previous = lastReferencedFilesRef.current;
+
+            if (/\b(both of them|both)\b/i.test(command) && previous.length !== 2) {
+                addMessage(
+                    'assistant',
+                    'I can resolve “both of them” only when the previous result contained exactly two files. Please specify the file numbers.'
+                );
+                return true;
+            }
+
+            let chosen = previous;
+
+            if (/\b(the first one|first one)\b/i.test(command)) {
+                chosen = previous.slice(0, 1);
+            } else if (/\b(the second one|second one)\b/i.test(command)) {
+                chosen = previous.slice(1, 2);
+            } else if (/\b(the last one|last one)\b/i.test(command)) {
+                chosen = previous.slice(-1);
+            } else if (/\b(it|that one)\b/i.test(command)) {
+                chosen = previous.slice(0, 1);
+            }
+
+            const positions = chosen
+                .map((item) => {
+                    const id = getFileId(item);
+                    return files.findIndex(
+                        (candidate) =>
+                            Number(getFileId(candidate)) === Number(id)
+                    ) + 1;
+                })
+                .filter((position) => position > 0);
+
+            if (positions.length) {
+                const action = command.match(
+                    /^\s*(?:please\s+)?(delete|remove|merge|combine|convert|rename|download)\b/i
+                )?.[1];
+
+                if (action) {
+                    const tail = command
+                        .replace(
+                            /^\s*(?:please\s+)?(?:delete|remove|merge|combine|convert|rename|download)\b/i,
+                            ''
+                        )
+                        .trim();
+
+                    const numbers = positions.join(' and ');
+                    command = `${action} ${numbers}${
+                        tail &&
+                        !/^\b(?:both|both of them|the first one|first one|the second one|second one|the last one|last one|it|that one)\b/i.test(tail)
+                            ? ` ${tail}`
+                            : ''
+                    }`;
+                }
+            }
+        }
+
+        const result = await resolveFileCommand(
+            command,
+            effectiveSelectedFileId
+        );
+
+        // Guard against an empty or malformed API response before reading fields.
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+            console.error('Invalid file command response:', result);
+            throw new Error('Invalid response received from the AI backend.');
+        }
 
         console.log('File command API response:', result);
 
-        // =================================================
-        // PDF MERGE PREVIEW
-        // =================================================
+        if (Array.isArray(result.matched_files) && result.matched_files.length) {
+            lastReferencedFilesRef.current = result.matched_files;
+        }
 
+        if (!result.intent) {
+            throw new Error(
+                result.message || 'The AI backend response is missing the intent field.'
+            );
+        }
+
+        // Multi-format merge preview.
         if (result.intent === 'merge') {
             if (
                 result.requires_confirmation &&
+                result.confirmation_token &&
                 Array.isArray(result.merge_file_ids) &&
                 result.merge_file_ids.length >= 2
             ) {
@@ -321,11 +490,8 @@ function AIWorkspace({
 
                 addMessage(
                     'assistant',
-                    result.message ||
-                        'Please review the selected PDF files before merging.',
-                    {
-                        type: 'merge-preview'
-                    }
+                    result.message || 'Please review the selected files before merging.',
+                    { type: 'merge-preview' }
                 );
 
                 return true;
@@ -333,20 +499,17 @@ function AIWorkspace({
 
             addMessage(
                 'assistant',
-                result.message || 'Unable to prepare the PDF merge.'
+                result.message || 'Unable to prepare the file merge.'
             );
-
             return true;
         }
 
-        // =================================================
-        // FILE CONVERSION PREVIEW
-        // =================================================
-
+        // File conversion preview. Do not confirm the operation here;
+        // confirmation happens only after the user clicks the confirmation button.
         if (result.intent === 'convert') {
-
             if (
                 result.requires_confirmation &&
+                result.confirmation_token &&
                 result.convert_file_id &&
                 result.target_format
             ) {
@@ -354,11 +517,8 @@ function AIWorkspace({
 
                 addMessage(
                     'assistant',
-                    result.message ||
-                        'Please review the conversion before proceeding.',
-                    {
-                        type: 'conversion-preview'
-                    }
+                    result.message || 'Please review the conversion before proceeding.',
+                    { type: 'conversion-preview' }
                 );
 
                 return true;
@@ -368,35 +528,23 @@ function AIWorkspace({
                 'assistant',
                 result.message || 'Unable to prepare the conversion.'
             );
-
             return true;
         }
 
-        // =================================================
-        // EXISTING RENAME / DELETE / DESCRIPTION CONFIRMATION
-        // =================================================
-
-        if (
-            result.requires_confirmation &&
-            result.confirmation_token
-        ) {
+        // Rename, delete, and description-update confirmation.
+        if (result.requires_confirmation && result.confirmation_token) {
             setPendingOperation(result);
 
             addMessage(
                 'assistant',
                 result.message || 'Please review this operation before confirming.',
-                {
-                    type: 'confirmation'
-                }
+                { type: 'confirmation' }
             );
 
             return true;
         }
 
-        // =================================================
-        // EXISTING DOWNLOAD OPERATION
-        // =================================================
-
+        // Download an identified file.
         if (
             result.intent === 'download' &&
             result.file_id &&
@@ -409,52 +557,95 @@ function AIWorkspace({
                     ? getDisplayFilename(file)
                     : result.filename || 'download';
 
-            await downloadFileToDevice(
-                result.file_id,
-                downloadName
-            );
+            await downloadFileToDevice(result.file_id, downloadName);
 
             addMessage(
                 'assistant',
                 `Your download has started: **${downloadName}**`
             );
-
             return true;
         }
 
-        // =================================================
-        // SEARCH / LIST RESULTS
-        // =================================================
-
+        // Search/list results and ambiguous destructive-operation matches.
         if (result.matched_files?.length > 0) {
-            handleSearchResults(result);
+            if (
+                result.requires_selection &&
+                result.matched_files.length > 1 &&
+                ['delete', 'rename', 'update_description'].includes(result.intent)
+            ) {
+                setPendingSelection({
+                    command: userMessage,
+                    intent: result.intent,
+                    files: result.matched_files
+                });
 
-            if (result.requires_selection && result.matched_files.length > 1) {
-                addMessage(
-                    'assistant',
-                    'More than one file matches. Please select the exact file you want to use.'
-                );
+                handleSearchResults(result);
+                return 'selection';
             }
 
+            handleSearchResults(result);
             return true;
         }
 
-        if (result.intent && result.intent !== 'unsupported') {
+        if (result.intent !== 'unsupported') {
             addMessage(
                 'assistant',
                 result.message || 'Your request has been processed.'
             );
-
             return true;
         }
 
         return false;
     };
-        // =====================================================
+
+    // =====================================================
     // SELECT A MATCHED FILE
     // =====================================================
 
-    const handleSelectMatchedFile = (file) => {
+    const handleSelectMatchedFile = async (file) => {
+        // When a destructive command is awaiting selection, clicking a
+        // result must resume that command instead of only setting activeFile.
+        if (pendingSelection) {
+            const selectedFileId = getFileId(file);
+
+            if (!selectedFileId) {
+                addMessage('assistant', 'Unable to identify the selected file.');
+                return;
+            }
+
+            setLoading(true);
+            setError('');
+
+            try {
+                const originalCommand = pendingSelection.command;
+                const handled = await handleFileCommand(
+                    originalCommand,
+                    selectedFileId
+                );
+
+                if (handled === 'selection') {
+                    // Keep the refreshed candidate list if the backend still
+                    // requires the user to disambiguate the files.
+                    return;
+                }
+
+                if (handled) {
+                    setPendingSelection(null);
+                    setActiveFile(file);
+                    return;
+                }
+
+                throw new Error('Unable to resume the original file operation.');
+            } catch (err) {
+                setError(err.message || 'Unable to select this file.');
+                addMessage('assistant', `Unable to select this file: ${err.message}`);
+            } finally {
+                setLoading(false);
+            }
+
+            return;
+        }
+
         setActiveFile(file);
 
         addMessage(
@@ -468,135 +659,108 @@ function AIWorkspace({
     // =====================================================
 
     const handleConfirmOperation = async () => {
-        if (!pendingOperation || loading) return;
+        // Capture the operation once so the same object is used throughout
+        // this async handler, even if React state changes during the request.
+        const operation = pendingOperation;
+
+        if (loading) return;
+
+        if (
+            !operation ||
+            typeof operation !== 'object' ||
+            !operation.intent ||
+            !operation.confirmation_token
+        ) {
+            setError('There is no valid pending operation to confirm. Please submit the command again.');
+            setPendingOperation(null);
+            return;
+        }
 
         setLoading(true);
         setError('');
 
         try {
+            const result = await confirmFileOperation(
+                operation.confirmation_token
+            );
 
-            // =================================================
-            // PDF MERGE
-            // =================================================
+            if (!result || typeof result !== 'object') {
+                throw new Error('The confirmation endpoint returned an invalid response.');
+            }
 
-            if (pendingOperation.intent === 'merge') {
-                const fileIds = pendingOperation.merge_file_ids;
+            if (result.success === false) {
+                throw new Error(result.message || 'The operation could not be completed.');
+            }
 
-                if (!fileIds || fileIds.length < 2) {
-                    throw new Error(
-                        'At least two PDF files are required.'
-                    );
+            // Multi-format merge completion.
+            if (operation.intent === 'merge') {
+                if (!result.merged_file?.id) {
+                    throw new Error(result.message || 'File merge failed.');
                 }
 
-                const result = await mergeFiles(fileIds);
-
                 const mergedFilename =
-                    result.original_filename ||
-                    result.filename ||
-                    'merged_document.pdf';
+                    result.merged_file.original_filename || 'merged_document';
 
                 setPendingOperation(null);
 
                 addMessage(
                     'assistant',
-                    `PDF merge completed successfully! **${mergedFilename}** has been saved to your file library.`
+                    `Merge completed successfully! **${mergedFilename}** has been saved to your file library.`
                 );
 
                 if (onFilesChanged) {
                     await onFilesChanged();
                 }
-
                 return;
             }
 
-            // =================================================
-            // FILE CONVERSION
-            // =================================================
-
-            if (pendingOperation.intent === 'convert') {
-
-                const fileId = pendingOperation.convert_file_id;
-                const targetFormat = pendingOperation.target_format;
-
-                if (!fileId || !targetFormat) {
+            // File conversion completion.
+            if (operation.intent === 'convert') {
+                if (!Array.isArray(result.converted_files) || !result.converted_files.length) {
                     throw new Error(
-                        'Conversion information is missing.'
-                    );
-                }
-
-                const result = await convertFile(
-                    fileId,
-                    targetFormat
-                );
-
-                if (!result?.success || !result.converted_files?.length) {
-                    throw new Error(
-                        result?.message || 'Conversion did not produce any files.'
+                        result.message || 'Conversion did not produce any files.'
                     );
                 }
 
                 const convertedFiles = result.converted_files;
-
                 setPendingOperation(null);
 
                 addMessage(
                     'assistant',
-                    `Conversion completed successfully! **${convertedFiles.length}** converted file(s) have been saved to your library.`
+                    `Conversion completed successfully! **${convertedFiles.length}** converted file(s) have been saved to your library.`,
+                    {
+                        type: 'conversion-downloads',
+                        files: convertedFiles
+                    }
                 );
 
-                // Refresh library before starting downloads.
                 if (onFilesChanged) {
                     await onFilesChanged();
                 }
-
-                // Download every generated output.
-                // PDF-to-image conversions can generate multiple files.
-                let downloadErrors = [];
-
-                for (const file of convertedFiles) {
-                    try {
-                        await downloadFileToDevice(
-                            file.id,
-                            file.original_filename
-                        );
-                    } catch (downloadError) {
-                        console.error(
-                            'Converted file download error:',
-                            downloadError
-                        );
-
-                        downloadErrors.push(file.original_filename);
-                    }
-                }
-
-                if (downloadErrors.length > 0) {
-                    addMessage(
-                        'assistant',
-                        `The converted files are saved in your library, but automatic downloading failed for: ${downloadErrors.join(', ')}. You can download them from the file list.`
-                    );
-                } else {
-                    addMessage(
-                        'assistant',
-                        'Your converted file download(s) have started.'
-                    );
-                }
-
                 return;
             }
 
-            // =================================================
-            // EXISTING RENAME / DELETE / DESCRIPTION UPDATE
-            // =================================================
-
-            if (!pendingOperation.confirmation_token) {
-                throw new Error('Confirmation token is missing.');
-            }
-
-            const result = await confirmFileOperation(
-                pendingOperation.confirmation_token
-            );
-
+            // Rename, delete, and description-update completion.
             setPendingOperation(null);
+
+            const deletedIds =
+                result.operation === 'delete_multi'
+                    ? (result.deleted_file_ids || []).map(Number)
+                    : result.operation === 'delete'
+                        ? [Number(result.file_id)]
+                        : [];
+
+            if (
+                activeFile &&
+                deletedIds.includes(Number(getFileId(activeFile)))
+            ) {
+                setActiveFile(null);
+                lastReferencedFilesRef.current = [];
+
+                if (onClearSelection) {
+                    onClearSelection();
+                }
+            }
 
             addMessage(
                 'assistant',
@@ -606,16 +770,47 @@ function AIWorkspace({
             if (onFilesChanged) {
                 await onFilesChanged();
             }
-
         } catch (err) {
+            console.error('File operation confirmation failed:', err);
             setError(err.message || 'Unable to complete the operation.');
 
             addMessage(
                 'assistant',
-                `Unable to complete the operation: ${err.message}`
+                `Unable to complete the operation: ${err.message || 'Unknown error'}`
             );
         } finally {
             setLoading(false);
+        }
+    };
+
+    // =====================================================
+    // DOWNLOAD CONVERTED FILES
+    // =====================================================
+
+    const handleDownloadConvertedFile = async (file) => {
+        const fileId = getFileId(file);
+        const filename = getDisplayFilename(file);
+
+        if (!fileId) {
+            addMessage(
+                'assistant',
+                `Unable to download **${filename}** because its file ID is missing.`
+            );
+            return;
+        }
+
+        try {
+            await downloadFileToDevice(fileId, filename);
+
+            addMessage(
+                'assistant',
+                `Download started: **${filename}**`
+            );
+        } catch (err) {
+            addMessage(
+                'assistant',
+                `Unable to download **${filename}**: ${err.message || 'Unknown error'}`
+            );
         }
     };
 
@@ -650,6 +845,19 @@ function AIWorkspace({
                 : null
         });
 
+
+        const isAcknowledgement =
+            /^(ok|okay|thanks|thank you|got it|understood)[.! ]*$/i
+                .test(userMessage);
+
+        if (isAcknowledgement) {
+            addMessage(
+                'assistant',
+                'Great! Let me know if you need help with any of your files.'
+            );
+            return;
+        }
+
         // Prepare recent conversation history.
         const conversationHistory = chatHistory
             .filter((chat) =>
@@ -666,68 +874,112 @@ function AIWorkspace({
         setLoading(true);
 
         try {
-            // First interpret file-management commands.
-            const commandHandled = await handleFileCommand(userMessage);
+            // Handle cancellation of a converted-file download locally.
+            const isDownloadCancellation =
+                /^(no|no thanks|don't download|do not download|cancel download|skip download)[.! ]*$/i
+                    .test(userMessage);
 
-            if (commandHandled) return;
+            const lastAssistantMessage = [...chatHistory]
+                .reverse()
+                .find((chat) => chat.role === 'assistant');
+
+            if (
+                isDownloadCancellation &&
+                lastAssistantMessage?.type === 'conversion-downloads'
+            ) {
+                addMessage(
+                    'assistant',
+                    'No problem! Your converted file is safely saved in File Library. You can download it whenever you need it.'
+                );
+                return;
+              }
+            // If a destructive command is waiting for duplicate-file
+            // selection, resolve the choice locally and resume the original command.
+            if (pendingSelection) {
+                const selection = resolvePendingFileSelection(
+                    userMessage,
+                    pendingSelection.files
+                );
+
+                if (!selection.selectedFile) {
+                    addMessage(
+                        'assistant',
+                        selection.message || 'Please select one of the matching files.'
+                    );
+                    return;
+                }
+
+                const selectedFileId = getFileId(selection.selectedFile);
+
+                if (!selectedFileId) {
+                    throw new Error('The selected file does not have a valid file ID.');
+                }
+
+                const originalCommand = pendingSelection.command;
+                const commandResult = await handleFileCommand(
+                    originalCommand,
+                    selectedFileId
+                );
+
+                // If the backend still reports multiple matches, retain the
+                // refreshed selection state instead of clearing it.
+                if (commandResult === 'selection') return;
+
+                if (commandResult) {
+                    setPendingSelection(null);
+                    return;
+                }
+
+                throw new Error('Unable to resume the original file operation.');
+            }
 
             const lower = userMessage.toLowerCase();
 
-            const refersToCurrentFile =
-                /\b(this file|that file|the file|this image|that image|this document|that document|it|its|their)\b/i
-                    .test(userMessage);
+            // Keep actual file-management operations separate from questions
+            // about the currently selected document/archive.
+            const isExplicitManagementCommand =
+    /\b(delete|remove|rename|change the name|update the description|set the description|merge|combine|convert|download|summarize|summary|extract key points|key points)\b/i
+        .test(userMessage);
 
-            const hasActiveFile = !!activeFile;
+            const isLibrarySearchCommand =
+                /\b(find|search|show|list|locate)\b/i.test(userMessage) &&
+                /\b(my|uploaded|all)\s+(files?|images?|documents?|pdfs?)\b/i.test(userMessage) &&
+                !/\b(inside|within|in)\s+(this\s+)?(zip|archive|file|document)\b/i.test(userMessage);
 
+            // If a file is active, normal questions belong to that file.
+            // Do not send archive metadata questions to the general command
+            // interpreter (which can return the total library file count).
             if (
-                hasActiveFile &&
-                /\b(summarize|summarise|summary)\b/.test(lower)
-            ) {
-                await runInlineAction(activeFile, 'summary');
-                return;
-            }
-
-            if (
-                hasActiveFile &&
-                /\b(key points|keypoint|important points)\b/.test(lower)
-            ) {
-                await runInlineAction(activeFile, 'keypoints');
-                return;
-            }
-
-            const asksAboutImage =
-                /\b(image|photo|picture|visual|shown in)\b/i.test(userMessage);
-
-            if (hasActiveFile && asksAboutImage && !isImage) {
-                addMessage(
-                    'assistant',
-                    'Your currently selected file is not an image. Please search for and select the image you want me to analyze.'
-                );
-                return;
-            }
-
-            const isClearlyDocumentQuestion =
-                /\b(explain|describe|summarize|summarise|summary|key points|what does|what is|who is|when was|where is|according to|in the document|in this document)\b/i
-                    .test(userMessage);
-
-            if (
-                hasActiveFile &&
-                (refersToCurrentFile || isClearlyDocumentQuestion)
+                activeFile &&
+                !isExplicitManagementCommand &&
+                !isLibrarySearchCommand
             ) {
                 await handleFileQuestion(
                     activeFile,
                     userMessage,
                     conversationHistory
                 );
+                return;
+            }
 
+            // Only actual file operations and library searches reach the
+            // natural-language file-command resolver.
+            const commandHandled = await handleFileCommand(userMessage);
+            if (commandHandled) return;
+
+            if (activeFile) {
+                await handleFileQuestion(
+                    activeFile,
+                    userMessage,
+                    conversationHistory
+                );
                 return;
             }
 
             addMessage(
                 'assistant',
-                'I can search your uploaded files or answer questions about a selected file. Try something like **Find my image files** or select a file and ask me a question.'
+                'I can search your uploaded files or answer questions about a selected file. Try **Find my uploaded files** or select a file and ask me a question.'
             );
-
         } catch (err) {
             console.error('Assistant error:', err);
 
@@ -924,6 +1176,31 @@ function AIWorkspace({
                             </ReactMarkdown>
                         </div>
 
+                        {/* CONVERTED FILE DOWNLOADS */}
+                        {chat.type === 'conversion-downloads' && (
+                            <div className="converted-download-list">
+                                {chat.files?.map((file, index) => (
+                                    <div
+                                        className="ai-confirmation-card converted-download-card"
+                                        key={getFileId(file) || `${getDisplayFilename(file)}-${index}`}
+                                    >
+                                        <div className="conversion-detail">
+                                            <span>Converted file</span>
+                                            <strong>{getDisplayFilename(file)}</strong>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            className="converted-download-button"
+                                            onClick={() => handleDownloadConvertedFile(file)}
+                                        >
+                                            ↓ Download
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
                         {/* FILE SEARCH RESULTS */}
                         {chat.type === 'file-results' && (
                             <div className="chat-file-results">
@@ -936,7 +1213,14 @@ function AIWorkspace({
                                             handleSelectMatchedFile(item.file)
                                         }
                                     >
-                                        📄 {item.filename}
+                                        <span className="chat-file-result-details">
+                                            <strong>{item.number > 0 ? `#${item.number} ` : ''}📄 {item.filename}</strong>
+                                            <small>
+                                                {item.file?.description?.trim()
+                                                    ? item.file.description
+                                                    : 'No description available'}
+                                            </small>
+                                        </span>
                                         <span>Use this file</span>
                                     </button>
                                 ))}
@@ -949,7 +1233,7 @@ function AIWorkspace({
                                 <div className="ai-confirmation-card merge-preview-card">
 
                                     <p>
-                                        <strong>PDF files selected for merging:</strong>
+                                        <strong>{(pendingOperation.file_type || getDisplayFilename(pendingOperation.matched_files?.[0] || {}).split('.').pop() || 'files').toUpperCase()} files selected for merging:</strong>
                                     </p>
 
                                     <ol className="merge-file-list">
@@ -1057,6 +1341,26 @@ function AIWorkspace({
                                             {pendingOperation.filename}
                                         </p>
                                     )}
+
+                                    {Array.isArray(pendingOperation.matched_files) &&
+                                        pendingOperation.matched_files.length > 0 && (
+                                            <div>
+                                                <p>
+                                                    <strong>
+                                                        {pendingOperation.matched_files.length === 1
+                                                            ? 'File selected:'
+                                                            : 'Files selected:'}
+                                                    </strong>
+                                                </p>
+                                                <ol>
+                                                    {pendingOperation.matched_files.map((file, index) => (
+                                                        <li key={getFileId(file) || `${getDisplayFilename(file)}-${index}`}>
+                                                            {getDisplayFilename(file)}
+                                                        </li>
+                                                    ))}
+                                                </ol>
+                                            </div>
+                                        )}
 
                                     {pendingOperation.new_filename && (
                                         <p>

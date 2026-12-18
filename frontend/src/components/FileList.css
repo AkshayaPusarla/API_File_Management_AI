@@ -1,0 +1,118 @@
+.files-section {
+    margin-top: 0;
+}
+
+.files-section > h3,
+.files-header {
+    display: none;
+}
+
+/* File format toolbar */
+.file-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
+    margin-bottom: 18px;
+}
+
+.file-toolbar-info h3 {
+    font-size: 16px;
+    margin: 0 0 6px;
+}
+
+.file-toolbar-info p {
+    color: #9298a8;
+    font-size: 12px;
+    margin: 0;
+}
+
+.file-filter {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.file-filter label {
+    color: #73798b;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.file-filter select {
+    min-width: 175px;
+    padding: 10px 30px 10px 12px;
+    border: 1px solid #e1e3eb;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #30364a;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.file-filter select:focus {
+    outline: none;
+    border-color: #5146e5;
+    box-shadow: 0 0 0 2px #5146e51a;
+}
+
+/* Empty category state */
+.empty-files-state {
+    text-align: center;
+    padding: 45px 20px;
+    border: 1px dashed #dfe2eb;
+    border-radius: 10px;
+    margin-top: 15px;
+}
+
+.empty-files-state h3 {
+    font-size: 15px;
+    margin: 0 0 8px;
+}
+
+.empty-files-state p {
+    color: #9298a8;
+    font-size: 12px;
+}
+
+.empty-files-state button {
+    margin-top: 12px;
+    padding: 9px 15px;
+    background: #5146e5;
+    color: white;
+    border: none;
+    border-radius: 7px;
+}
+
+/* File selection state */
+.selectable-file {
+    cursor: pointer;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.selectable-file:hover {
+    border-color: #d8ccff;
+}
+
+.selectable-file.selected {
+    border-color: #7950ed;
+    background: #f7f4ff;
+}
+
+/* Responsive file toolbar */
+@media (max-width: 600px) {
+    .file-toolbar {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .file-filter {
+        width: 100%;
+    }
+
+    .file-filter select {
+        flex: 1;
+    }
+}

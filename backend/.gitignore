@@ -1,3 +1,4 @@
+
 # Environment and secrets
 .env
 .env.*
@@ -6,16 +7,38 @@
 # Python environments and caches
 venv/
 .venv/
-node_modules/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 
-# Runtime data
+# Node dependencies
+node_modules/
+
+# Runtime data and uploads
 uploads/*
 !uploads/.gitkeep
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Database files
+*.db
 *.sqlite
 *.sqlite3
-*.db
+
+# Frontend build output
+dist/
+build/
+frontend/dist/
+frontend/build/
+.vite/
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log

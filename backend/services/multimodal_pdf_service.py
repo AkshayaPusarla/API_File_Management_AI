@@ -1,10 +1,15 @@
 
 import os
 import tempfile
+import logging
 
 import pymupdf
 
 from services.vision_service import analyze_image
+
+logger = logging.getLogger(__name__)
+
+MAX_IMAGE_SIZE = 10 * 1024 * 1024
 
 
 def page_has_visual_content(page) -> bool:
@@ -13,53 +18,108 @@ def page_has_visual_content(page) -> bool:
 
     Embedded images and PDF drawings are used as signals.
     """
+
     has_images = bool(page.get_images(full=True))
     has_drawings = bool(page.get_drawings())
 
     return has_images or has_drawings
 
 
-def render_page_as_jpeg(page, output_path: str) -> None:
+def render_page_as_jpeg(
+    page,
+    output_path: str
+) -> None:
     """
-    Render a PDF page to a JPEG image.
+    Render a PDF page to JPEG.
 
-    Reduce resolution if necessary to respect the
-    10 MB limit in vision_service.py.
+    Reduce resolution when necessary to respect
+    the vision service's 10 MB image limit.
     """
+
     for dpi in (150, 120, 96, 72):
+
         pixmap = page.get_pixmap(
             dpi=dpi,
             colorspace=pymupdf.csRGB,
             alpha=False
         )
 
-        image_bytes = pixmap.tobytes(
-            "jpeg",
-            jpg_quality=80
-        )
+        try:
 
-        if len(image_bytes) <= 10 * 1024 * 1024:
+            image_bytes = pixmap.tobytes(
+                "jpeg",
+                jpg_quality=80
+            )
+
+        except (TypeError, RuntimeError):
+
+            # Fallback for PyMuPDF versions where
+            # JPEG output through tobytes is unavailable.
+            from PIL import Image
+            from io import BytesIO
+
+            image = Image.frombytes(
+                "RGB",
+                [pixmap.width, pixmap.height],
+                pixmap.samples
+            )
+
+            buffer = BytesIO()
+
+            image.save(
+                buffer,
+                format="JPEG",
+                quality=80
+            )
+
+            image_bytes = buffer.getvalue()
+
+        if len(image_bytes) <= MAX_IMAGE_SIZE:
+
             with open(output_path, "wb") as image_file:
                 image_file.write(image_bytes)
+
+            logger.info(
+                "[PDF] Page rendered successfully at %s DPI.",
+                dpi
+            )
+
             return
 
     raise ValueError(
-        "PDF page could not be rendered within the 10 MB image limit."
+        "PDF page could not be rendered within "
+        "the 10 MB image limit."
     )
 
 
-async def process_pdf_multimodal(file_path: str) -> str:
+async def process_pdf_multimodal(
+    file_path: str
+) -> str:
     """
-    Process every PDF page using text extraction,
-    vision analysis, or both.
+    Process every PDF page using:
 
-    Returns unified page-level content.
+    1. Text extraction.
+    2. Vision analysis.
+    3. Both methods when a page contains text and visuals.
+
+    Returns combined page-level content.
     """
 
     if not os.path.isfile(file_path):
-        raise FileNotFoundError("PDF file not found.")
+        raise FileNotFoundError(
+            "PDF file not found."
+        )
 
     processed_pages = []
+
+    successful_vision_pages = 0
+    failed_vision_pages = 0
+    pages_with_text = 0
+
+    logger.info(
+        "[PDF] Starting multimodal processing: %s",
+        os.path.basename(file_path)
+    )
 
     with pymupdf.open(file_path) as pdf:
 
@@ -69,29 +129,75 @@ async def process_pdf_multimodal(file_path: str) -> str:
             )
 
         if len(pdf) == 0:
-            raise ValueError("The PDF contains no pages.")
+            raise ValueError(
+                "The PDF contains no pages."
+            )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        logger.info(
+            "[PDF] Total pages: %s",
+            len(pdf)
+        )
 
-            for page_number, page in enumerate(pdf, start=1):
+        with tempfile.TemporaryDirectory(
+            prefix="fileflow_pdf_"
+        ) as temp_dir:
+
+            for page_number, page in enumerate(
+                pdf,
+                start=1
+            ):
+
+                logger.info(
+                    "[PDF] Processing page %s",
+                    page_number
+                )
 
                 page_sections = [
-                    f"\n===== PAGE {page_number} ====="
+                    f"===== PAGE {page_number} ====="
                 ]
 
-                # Extract selectable text from the page.
+                # ---------------------------------
+                # Step 1: Extract selectable text
+                # ---------------------------------
+
                 page_text = page.get_text("text").strip()
 
                 if page_text:
+
+                    pages_with_text += 1
+
                     page_sections.append(
                         "TEXT CONTENT:\n" + page_text
                     )
 
-                # Decide whether visual analysis is needed.
+                    logger.info(
+                        "[PDF] Text extracted from page %s",
+                        page_number
+                    )
+
+                else:
+
+                    logger.info(
+                        "[PDF] No selectable text on page %s",
+                        page_number
+                    )
+
+                # ---------------------------------
+                # Step 2: Detect visual content
+                # ---------------------------------
+
+                has_visual_content = page_has_visual_content(
+                    page
+                )
+
                 needs_vision = (
                     not page_text
-                    or page_has_visual_content(page)
+                    or has_visual_content
                 )
+
+                # ---------------------------------
+                # Step 3: Analyze visual content
+                # ---------------------------------
 
                 if needs_vision:
 
@@ -101,55 +207,113 @@ async def process_pdf_multimodal(file_path: str) -> str:
                     )
 
                     try:
+
                         render_page_as_jpeg(
                             page,
                             image_path
+                        )
+
+                        logger.info(
+                            "[PDF VISION] Analyzing page %s",
+                            page_number
                         )
 
                         visual_description = await analyze_image(
                             image_path,
                             (
                                 f"Analyze PDF page {page_number}. "
-                                "Describe its visible content, including "
+                                "Describe its visible content carefully. "
+                                "Include objects, people, scenes, "
                                 "diagrams, charts, tables, screenshots, "
                                 "scanned text, labels and important values. "
-                                "Preserve names, dates and numbers. "
-                                "Do not guess information that is unclear."
+                                "Preserve visible names, dates and numbers. "
+                                "Do not guess unclear information."
                             )
                         )
 
-                        if visual_description.strip():
-                            page_sections.append(
-                                "VISUAL CONTENT:\n"
-                                + visual_description
+                        if not visual_description.strip():
+
+                            raise ValueError(
+                                "Vision model returned an empty description."
                             )
+
+                        successful_vision_pages += 1
+
+                        logger.info(
+                            "[PDF VISION] Successfully analyzed page %s",
+                            page_number
+                        )
+
+                        page_sections.append(
+                            "VISUAL CONTENT:\n"
+                            + visual_description
+                        )
 
                     except Exception as error:
-                        page_sections.append(
-                            "VISUAL ANALYSIS STATUS: "
-                            f"Could not analyze this page: {error}"
+
+                        failed_vision_pages += 1
+
+                        logger.exception(
+                            "[PDF VISION ERROR] "
+                            "Page %s failed: %s",
+                            page_number,
+                            error
                         )
 
+                        page_sections.append(
+                            "VISUAL ANALYSIS FAILED:\n"
+                            f"{type(error).__name__}: {str(error)}"
+                        )
+
+                # ---------------------------------
+                # Step 4: Save page result
+                # ---------------------------------
+
                 if not page_text and not needs_vision:
+
                     page_sections.append(
                         "No readable content was found."
                     )
-
-                if not page_text and needs_vision:
-                    if len(page_sections) == 1:
-                        page_sections.append(
-                            "No readable text was extracted."
-                        )
 
                 processed_pages.append(
                     "\n\n".join(page_sections)
                 )
 
-    result = "\n\n".join(processed_pages).strip()
+    # ---------------------------------
+    # Step 5: Combine all page results
+    # ---------------------------------
+
+    result = "\n\n".join(
+        processed_pages
+    ).strip()
+
+    logger.info(
+        "[PDF] Processing completed. "
+        "Pages with text: %s, "
+        "Vision successful: %s, "
+        "Vision failed: %s",
+        pages_with_text,
+        successful_vision_pages,
+        failed_vision_pages
+    )
+
+    # Do not silently return failure markers as if
+    # they were actual extracted document content.
+    if (
+        pages_with_text == 0
+        and successful_vision_pages == 0
+    ):
+
+        raise RuntimeError(
+            "No readable text or successful visual descriptions "
+            "could be extracted from the PDF. "
+            "Check the PDF VISION ERROR logs for details."
+        )
 
     if not result:
+
         raise ValueError(
-            "No readable text or visual content was found in the PDF."
+            "No readable text or visual content was found."
         )
 
     return result

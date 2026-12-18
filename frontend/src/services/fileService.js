@@ -1,15 +1,17 @@
-
 const API_URL = "http://127.0.0.1:8000/files";
 const AI_API_URL = "http://127.0.0.1:8000/ai";
 
-
-// =====================================================
-// FILE UPLOAD AND RETRIEVAL
-// =====================================================
+const getErrorMessage = async (response, fallback) => {
+    try {
+        const error = await response.json();
+        return error.detail || error.message || fallback;
+    } catch {
+        return fallback;
+    }
+};
 
 export const uploadFile = async (file, description = "") => {
     const formData = new FormData();
-
     formData.append("file", file);
     formData.append("description", description);
 
@@ -19,53 +21,58 @@ export const uploadFile = async (file, description = "") => {
     });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "File upload failed");
+        throw new Error(await getErrorMessage(response, "File upload failed"));
     }
 
-    return await response.json();
+    return response.json();
 };
 
+export const uploadFiles = async (files, description = "") => {
+    const formData = new FormData();
+
+    Array.from(files).forEach((file) => {
+        formData.append("files", file);
+    });
+
+    formData.append("description", description);
+
+    const response = await fetch(`${API_URL}/upload-multiple`, {
+        method: "POST",
+        body: formData
+    });
+
+    if (!response.ok) {
+        throw new Error(await getErrorMessage(response, "Batch upload failed"));
+    }
+
+    return response.json();
+};
 
 export const getAllFiles = async () => {
     const response = await fetch(`${API_URL}/`);
 
     if (!response.ok) {
-        throw new Error("Failed to fetch files");
+        throw new Error(await getErrorMessage(response, "Failed to fetch files"));
     }
 
-    return await response.json();
+    return response.json();
 };
 
-
-// =====================================================
-// FILE DOWNLOAD
-// =====================================================
-
-// Returns the downloaded file as a Blob.
 export const downloadFile = async (fileId) => {
-    const response = await fetch(
-        `${API_URL}/${fileId}/download`
-    );
+    const response = await fetch(`${API_URL}/${fileId}/download`);
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to download file");
+        throw new Error(await getErrorMessage(response, "Failed to download file"));
     }
 
-    return await response.blob();
+    return response.blob();
 };
 
-
-// Downloads a file directly to the user's device.
-export const downloadFileToDevice = async (
-    fileId,
-    filename = "download"
-) => {
+export const downloadFileToDevice = async (fileId, filename = "download") => {
     const blob = await downloadFile(fileId);
     const blobUrl = window.URL.createObjectURL(blob);
-
     const link = document.createElement("a");
+
     link.href = blobUrl;
     link.download = filename;
 
@@ -80,30 +87,21 @@ export const downloadFileToDevice = async (
     return true;
 };
 
-
-// =====================================================
-// UPDATE AND DELETE FILES
-// =====================================================
-
 export const updateFile = async (fileId, description) => {
     const response = await fetch(`${API_URL}/${fileId}`, {
         method: "PUT",
         headers: {
             "Content-Type": "application/json"
         },
-        body: JSON.stringify({
-            description
-        })
+        body: JSON.stringify({ description })
     });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to update file");
+        throw new Error(await getErrorMessage(response, "Failed to update file"));
     }
 
-    return await response.json();
+    return response.json();
 };
-
 
 export const deleteFile = async (fileId) => {
     const response = await fetch(`${API_URL}/${fileId}`, {
@@ -111,50 +109,15 @@ export const deleteFile = async (fileId) => {
     });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to delete file");
+        throw new Error(await getErrorMessage(response, "Failed to delete file"));
     }
 
-    return await response.json();
+    return response.json();
 };
 
-
-
-
-// Convert an existing file to another supported format.
-
-
-// Convert an existing file to a supported target format.
-export const convertFile = async (fileId, targetFormat) => {
-    const response = await fetch(`${API_URL}/${fileId}/convert`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target_format: targetFormat })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-        throw new Error(
-            data.detail || data.message || "File conversion failed"
-        );
-    }
-
-    return data;
-};
-
-
-
-
-// =====================================================
-// PDF MERGE
-// =====================================================
-
+// Supports PDF, DOCX and XLSX. The backend determines the merge
+// implementation from the selected files' extensions.
 export const mergeFiles = async (fileIds) => {
-    if (!Array.isArray(fileIds) || fileIds.length < 2) {
-        throw new Error("Select at least two PDF files to merge.");
-    }
-
     const response = await fetch(`${API_URL}/merge`, {
         method: "POST",
         headers: {
@@ -163,155 +126,154 @@ export const mergeFiles = async (fileIds) => {
         body: JSON.stringify(fileIds)
     });
 
-    const data = await response.json();
-
     if (!response.ok) {
-        throw new Error(data.detail || "Failed to merge PDF files");
+        throw new Error(
+            await getErrorMessage(response, "Failed to merge selected files")
+        );
     }
 
-    return data;
+    return response.json();
 };
-
 
 // =====================================================
 // AI DOCUMENT OPERATIONS
 // =====================================================
 
 export const summarizeFile = async (fileId) => {
-    const response = await fetch(
-        `${AI_API_URL}/summarize/${fileId}`,
-        {
-            method: "POST"
-        }
-    );
+    const response = await fetch(`${AI_API_URL}/summarize/${fileId}`, {
+        method: "POST"
+    });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to summarize document");
+        throw new Error(
+            await getErrorMessage(response, "Failed to summarize document")
+        );
     }
 
-    return await response.json();
+    return response.json();
 };
-
 
 export const getKeyPoints = async (fileId) => {
-    const response = await fetch(
-        `${AI_API_URL}/key-points/${fileId}`,
-        {
-            method: "POST"
-        }
-    );
+    const response = await fetch(`${AI_API_URL}/key-points/${fileId}`, {
+        method: "POST"
+    });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to extract key points");
+        throw new Error(
+            await getErrorMessage(response, "Failed to extract key points")
+        );
     }
 
-    return await response.json();
+    return response.json();
 };
 
-
-// Document Q&A with conversation history.
 export const askDocumentQuestion = async (
     fileId,
     question,
     conversationHistory = []
 ) => {
-    const response = await fetch(
-        `${AI_API_URL}/ask/${fileId}`,
-        {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                question,
-                conversation_history: conversationHistory
-            })
-        }
-    );
+    const response = await fetch(`${AI_API_URL}/ask/${fileId}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            question,
+            conversation_history: conversationHistory
+        })
+    });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Failed to answer question");
+        throw new Error(
+            await getErrorMessage(response, "Failed to answer question")
+        );
     }
 
-    return await response.json();
+    return response.json();
 };
 
-
-// Analyze an uploaded image.
 export const analyzeImage = async (fileId, question) => {
-    const response = await fetch(
-        `${AI_API_URL}/analyze-image/${fileId}`,
-        {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ question })
-        }
-    );
+    const response = await fetch(`${AI_API_URL}/analyze-image/${fileId}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ question })
+    });
 
     if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || "Image analysis failed");
+        throw new Error(
+            await getErrorMessage(response, "Image analysis failed")
+        );
     }
 
-    return await response.json();
+    return response.json();
 };
-
 
 // =====================================================
 // AI FILE COMMANDS
 // =====================================================
 
-// Interpret command, search the database and prepare an operation preview.
-export const resolveFileCommand = async (command) => {
-    const response = await fetch(
-        `${AI_API_URL}/file-command/resolve`,
-        {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ command })
-        }
-    );
+export const resolveFileCommand = async (
+    command,
+    selectedFileId = null
+) => {
+    const response = await fetch(`${AI_API_URL}/file-command/resolve`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            command,
+            selected_file_id: selectedFileId
+        })
+    });
+
+    if (!response.ok) {
+        throw new Error(
+            await getErrorMessage(response, "Unable to process file command")
+        );
+    }
+
+    return response.json();
+};
+
+export const convertFile = async (fileId, targetFormat) => {
+    const response = await fetch(`${API_URL}/convert/${fileId}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            target_format: targetFormat
+        })
+    });
 
     const data = await response.json();
 
     if (!response.ok) {
-        throw new Error(data.detail || "Unable to process file command");
+        throw new Error(data.detail || "Failed to convert file");
     }
 
     return data;
 };
 
-
-
-// Confirm and execute a previously previewed file operation.
 export const confirmFileOperation = async (confirmationToken) => {
-    const response = await fetch(
-        `${AI_API_URL}/file-command/confirm`,
-        {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                confirmation_token: confirmationToken
-            })
-        }
-    );
-
-    const data = await response.json();
+    const response = await fetch(`${AI_API_URL}/file-command/confirm`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            confirmation_token: confirmationToken
+        })
+    });
 
     if (!response.ok) {
-        throw new Error(data.detail || "Unable to confirm file operation");
+        throw new Error(
+            await getErrorMessage(response, "Unable to confirm file operation")
+        );
     }
 
-    return data;
+    return response.json();
 };
-
-

@@ -1,292 +1,339 @@
+import './FileUpload.css';
 
-import { useState, useRef } from 'react';
-import { uploadFile } from '../services/fileService';
+import { useRef, useState } from "react";
+import { uploadFiles } from "../services/fileService";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
 const ALLOWED_EXTENSIONS = [
-    '.pdf', '.doc', '.docx', '.rtf',
-    '.xlsx', '.xls', '.xlsm', '.csv',
-    '.txt', '.text', '.md', '.rst',
-    '.zip',
-    '.jpg', '.jpeg', '.png', '.gif', '.webp'
+    ".pdf", ".doc", ".docx", ".rtf",
+    ".xlsx", ".xls", ".xlsm", ".csv",
+    ".txt", ".text", ".md", ".rst",
+    ".zip", ".jpg", ".jpeg", ".png",
+    ".gif", ".webp"
 ];
 
-function formatFileSize(bytes) {
-    if (bytes < 1024) return `${bytes} Bytes`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+const getFileKey = (file) =>
+    `${file.name}:${file.size}:${file.lastModified}`;
 
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+const formatFileSize = (bytes) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024)
+        return `${(bytes / 1024).toFixed(1)} KB`;
 
-function getFileExtension(filename) {
-    const lastDot = filename.lastIndexOf('.');
-    return lastDot >= 0 ? filename.substring(lastDot).toLowerCase() : '';
-}
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 function FileUpload({ onUploadSuccess }) {
-    const [selectedFile, setSelectedFile] = useState(null);
-    const [description, setDescription] = useState('');
-    const [message, setMessage] = useState('');
-    const [messageType, setMessageType] = useState('');
+    const inputRef = useRef(null);
+
+    const [selectedFiles, setSelectedFiles] = useState([]);
+    const [descriptions, setDescriptions] = useState({});
+    const [message, setMessage] = useState("");
+    const [messageType, setMessageType] = useState("info");
     const [isUploading, setIsUploading] = useState(false);
     const [isDragging, setIsDragging] = useState(false);
 
-    const fileInputRef = useRef(null);
+    // Add selected files
+    const addFiles = (incomingFiles) => {
+        const accepted = [];
+        const rejected = [];
 
-    const validateAndSelectFile = (file) => {
-        if (!file) return;
+        Array.from(incomingFiles || []).forEach((file) => {
+            const extension =
+                `.${file.name.split(".").pop().toLowerCase()}`;
 
-        setMessage('');
-        setMessageType('');
-
-        if (file.size > MAX_FILE_SIZE) {
-            setSelectedFile(null);
-            setMessage('File size exceeds the 10 MB limit.');
-            setMessageType('error');
-
-            if (fileInputRef.current) {
-                fileInputRef.current.value = '';
+            if (!ALLOWED_EXTENSIONS.includes(extension)) {
+                rejected.push(`${file.name}: unsupported file type`);
+            } else if (file.size > MAX_FILE_SIZE) {
+                rejected.push(`${file.name}: exceeds the 10 MB limit`);
+            } else {
+                accepted.push(file);
             }
-            return;
-        }
+        });
 
-        const extension = getFileExtension(file.name);
+        setSelectedFiles((current) => {
+            const known = new Set(current.map(getFileKey));
 
-        if (!ALLOWED_EXTENSIONS.includes(extension)) {
-            setSelectedFile(null);
-            setMessage('This file format is not supported.');
-            setMessageType('error');
+            const uniqueIncoming = accepted.filter(
+                (file) => !known.has(getFileKey(file))
+            );
 
-            if (fileInputRef.current) {
-                fileInputRef.current.value = '';
-            }
-            return;
-        }
+            return [...current, ...uniqueIncoming];
+        });
 
-        setSelectedFile(file);
-    };
+        setDescriptions((current) => {
+            const updated = { ...current };
 
-    const handleFileChange = (event) => {
-        validateAndSelectFile(event.target.files[0]);
-    };
+            accepted.forEach((file) => {
+                const key = getFileKey(file);
 
-    const handleDragOver = (event) => {
-        event.preventDefault();
-        if (!isUploading) setIsDragging(true);
-    };
+                if (!(key in updated)) {
+                    updated[key] = "";
+                }
+            });
 
-    const handleDragLeave = (event) => {
-        event.preventDefault();
-        setIsDragging(false);
-    };
+            return updated;
+        });
 
-    const handleDrop = (event) => {
-        event.preventDefault();
-        setIsDragging(false);
-
-        if (isUploading) return;
-
-        const file = event.dataTransfer.files[0];
-
-        if (event.dataTransfer.files.length > 1) {
-            setMessage('Please upload one file at a time.');
-            setMessageType('error');
-            return;
-        }
-
-        validateAndSelectFile(file);
-    };
-
-    const removeSelectedFile = () => {
-        setSelectedFile(null);
-        setMessage('');
-        setMessageType('');
-
-        if (fileInputRef.current) {
-            fileInputRef.current.value = '';
+        if (rejected.length) {
+            setMessage(rejected.join("; "));
+            setMessageType("error");
+        } else if (accepted.length) {
+            setMessage(
+                `${accepted.length} file(s) added to the upload queue.`
+            );
+            setMessageType("success");
         }
     };
 
+    // Update individual description
+    const updateDescription = (file, value) => {
+        const key = getFileKey(file);
+
+        setDescriptions((current) => ({
+            ...current,
+            [key]: value
+        }));
+    };
+
+    // Remove individual file
+    const removeFile = (file) => {
+        const key = getFileKey(file);
+
+        setSelectedFiles((current) =>
+            current.filter((item) => getFileKey(item) !== key)
+        );
+
+        setDescriptions((current) => {
+            const updated = { ...current };
+            delete updated[key];
+            return updated;
+        });
+    };
+
+    // Clear upload queue
+    const clearAll = () => {
+        setSelectedFiles([]);
+        setDescriptions({});
+        setMessage("");
+    };
+
+    // Upload files with individual descriptions
     const handleUpload = async () => {
-        if (!selectedFile) {
-            setMessage('Please select a file first.');
-            setMessageType('error');
-            return;
-        }
+        if (!selectedFiles.length || isUploading) return;
+
+        setIsUploading(true);
+        setMessage("");
 
         try {
-            setIsUploading(true);
-            setMessage('');
-            setMessageType('');
+            const fileDescriptions = selectedFiles.map(
+                (file) => descriptions[getFileKey(file)] || ""
+            );
 
-            const result = await uploadFile(selectedFile, description);
+            const result = await uploadFiles(
+                selectedFiles,
+                fileDescriptions
+            );
 
-            setMessage('Your file has been uploaded successfully!');
-            setMessageType('success');
+            const failures = result.failed_files || [];
 
-            console.log('Upload response:', result);
+            const failureKeys = new Set(
+                failures.map((item) => item.filename)
+            );
 
-            await onUploadSuccess?.();
+            const details = failures.length
+                ? ` Failed: ${failures.map(
+                    (item) => `${item.filename}: ${item.error}`
+                ).join("; ")}`
+                : "";
 
-            setSelectedFile(null);
-            setDescription('');
+            setMessage(
+                `${result.message || "Upload completed."}${details}`
+            );
 
-            if (fileInputRef.current) {
-                fileInputRef.current.value = '';
+            setMessageType(
+                failures.length ? "error" : "success"
+            );
+
+            if ((result.uploaded_count || 0) > 0) {
+                const failedFiles = selectedFiles.filter(
+                    (file) => failureKeys.has(file.name)
+                );
+
+                setSelectedFiles(failedFiles);
+
+                if (onUploadSuccess) {
+                    await onUploadSuccess();
+                }
             }
 
         } catch (error) {
-            setMessage(error.message || 'File upload failed.');
-            setMessageType('error');
+            setMessage(
+                error.message || "Upload failed. Please try again."
+            );
+            setMessageType("error");
+
         } finally {
             setIsUploading(false);
         }
     };
 
     return (
-        <section className="upload-section">
+        <section className="upload-section file-upload-container">
 
-            {/* Drag and Drop Area */}
+            {/* Upload dropzone */}
             <div
-                className={`upload-dropzone ${isDragging ? 'dragging' : ''} ${
-                    selectedFile ? 'has-file' : ''
+                className={`upload-dropzone ${
+                    isDragging ? "dragging" : ""
                 }`}
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={handleDrop}
-                onClick={() => {
-                    if (!isUploading) fileInputRef.current?.click();
+                onDragOver={(event) => {
+                    event.preventDefault();
+                    setIsDragging(true);
                 }}
-                role="button"
-                tabIndex={0}
-                aria-label="Choose a file or drag and drop one here"
-                onKeyDown={(event) => {
-                    if (
-                        (event.key === 'Enter' || event.key === ' ') &&
-                        !isUploading
-                    ) {
-                        event.preventDefault();
-                        fileInputRef.current?.click();
-                    }
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(event) => {
+                    event.preventDefault();
+                    setIsDragging(false);
+                    addFiles(event.dataTransfer.files);
                 }}
             >
-                <input
-                    type="file"
-                    ref={fileInputRef}
-                    onChange={handleFileChange}
-                    accept={ALLOWED_EXTENSIONS.join(',')}
-                    hidden
-                    disabled={isUploading}
-                />
-
                 <div className="upload-cloud-icon">
                     <span>↑</span>
                 </div>
 
-                <h3>
-                    {isDragging
-                        ? 'Drop your file here'
-                        : 'Drag and drop your file here'}
-                </h3>
+                <h3>Drag and drop your files here</h3>
 
-                <p>or browse files from your computer</p>
+                <p>Upload multiple documents in one go</p>
+
+                <input
+                    ref={inputRef}
+                    type="file"
+                    multiple
+                    hidden
+                    accept={ALLOWED_EXTENSIONS.join(",")}
+                    onChange={(event) => {
+                        addFiles(event.target.files);
+                        event.target.value = "";
+                    }}
+                />
 
                 <button
                     type="button"
                     className="browse-file-button"
-                    onClick={(event) => {
-                        event.stopPropagation();
-                        fileInputRef.current?.click();
-                    }}
+                    onClick={() => inputRef.current?.click()}
                     disabled={isUploading}
                 >
-                    <span>＋</span> Browse Files
+                    Browse files
                 </button>
 
-                <div className="upload-format-note">
-                    <span>PDF</span>
-                    <span>DOCX</span>
-                    <span>XLSX</span>
-                    <span>CSV</span>
-                    <span>Images</span>
-                    <span>ZIP</span>
-                </div>
-
-                <small>Maximum file size: 10 MB · One file at a time</small>
+                <small>
+                    Maximum 10 MB per file · PDF, Word, Excel,
+                    images, text and ZIP
+                </small>
             </div>
 
-            {/* Selected File Preview */}
-            {selectedFile && (
-                <div className="selected-upload-file">
-                    <div className="selected-upload-icon">
-                        <span>FILE</span>
+            {/* Selected files */}
+            {selectedFiles.length > 0 && (
+                <div className="batch-selected-files">
+
+                    <div className="batch-selected-header">
+                        <div>
+                            <strong>
+                                {selectedFiles.length} file(s) ready to upload
+                            </strong>
+                            <p>
+                                Add a separate description for each file.
+                            </p>
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={clearAll}
+                            disabled={isUploading}
+                        >
+                            Clear all
+                        </button>
                     </div>
 
-                    <div className="selected-upload-details">
-                        <strong>{selectedFile.name}</strong>
-                        <span>
-                            {getFileExtension(selectedFile.name).toUpperCase().replace('.', '')}
-                            {' · '}
-                            {formatFileSize(selectedFile.size)}
-                        </span>
-                    </div>
+                    <div className="batch-selected-list">
 
-                    <button
-                        type="button"
-                        className="remove-upload-file"
-                        onClick={removeSelectedFile}
-                        disabled={isUploading}
-                        aria-label="Remove selected file"
-                    >
-                        ×
-                    </button>
+                        {selectedFiles.map((file, index) => (
+                            <div
+                                className="batch-selected-item"
+                                key={getFileKey(file)}
+                            >
+                                <div className="batch-file-top">
+                                    <span className="batch-file-index">
+                                        {index + 1}
+                                    </span>
+
+                                    <span
+                                        className="batch-file-name"
+                                        title={file.name}
+                                    >
+                                        {file.name}
+                                    </span>
+
+                                    <small>
+                                        {formatFileSize(file.size)}
+                                    </small>
+
+                                    <button
+                                        type="button"
+                                        disabled={isUploading}
+                                        onClick={() => removeFile(file)}
+                                    >
+                                        Remove
+                                    </button>
+                                </div>
+
+                                <label className="individual-description">
+                                    Description (optional)
+
+                                    <textarea
+                                        value={
+                                            descriptions[getFileKey(file)] || ""
+                                        }
+                                        onChange={(event) =>
+                                            updateDescription(
+                                                file,
+                                                event.target.value
+                                            )
+                                        }
+                                        placeholder={`Describe ${file.name}...`}
+                                        rows={2}
+                                        disabled={isUploading}
+                                    />
+                                </label>
+
+                            </div>
+                        ))}
+
+                    </div>
                 </div>
             )}
 
-            {/* Description */}
-            <div className="upload-description">
-                <label htmlFor="file-description">
-                    File Description <span>(Optional)</span>
-                </label>
-
-                <input
-                    id="file-description"
-                    type="text"
-                    placeholder="e.g. Project documentation, monthly report..."
-                    value={description}
-                    onChange={(event) => setDescription(event.target.value)}
-                    disabled={isUploading}
-                    maxLength={500}
-                />
-            </div>
-
-            {/* Upload Button */}
+            {/* Upload button */}
             <button
                 type="button"
-                className="upload-button"
+                className="batch-upload-button"
                 onClick={handleUpload}
-                disabled={!selectedFile || isUploading}
+                disabled={!selectedFiles.length || isUploading}
             >
-                {isUploading ? (
-                    <>
-                        <span className="upload-spinner"></span>
-                        Uploading your file...
-                    </>
-                ) : (
-                    <>
-                        <span>↑</span>
-                        Upload File
-                    </>
-                )}
+                {isUploading
+                    ? "Uploading files..."
+                    : `Upload ${selectedFiles.length} file(s)`}
             </button>
 
-            {/* Feedback */}
+            {/* Status message */}
             {message && (
-                <div className={`upload-feedback ${messageType}`}>
-                    <span>{messageType === 'success' ? '✓' : '!'}</span>
+                <p
+                    className={`batch-upload-message ${messageType}`}
+                    role="status"
+                >
                     {message}
-                </div>
+                </p>
             )}
 
         </section>

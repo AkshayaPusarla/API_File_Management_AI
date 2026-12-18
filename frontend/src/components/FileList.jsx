@@ -1,6 +1,10 @@
-
 import { useState, useEffect } from 'react';
 import FileDetails from './FileDetails';
+
+import './FileList.css';
+
+import './FileUpload.css';
+
 
 const FILE_CATEGORIES = {
     'All Files': [],
@@ -22,7 +26,7 @@ function getFileExtension(file) {
 }
 
 function FileList({
-    files,
+    files = [],
     onUpdateSuccess,
     selectedFile,
     onSelectFile,
@@ -36,12 +40,7 @@ function FileList({
         : localCategory;
 
     useEffect(() => {
-        if (
-            !Object.prototype.hasOwnProperty.call(
-                FILE_CATEGORIES,
-                activeCategory
-            )
-        ) {
+        if (!Object.prototype.hasOwnProperty.call(FILE_CATEGORIES, activeCategory)) {
             if (onCategoryChange) {
                 onCategoryChange('All Files');
             } else {
@@ -52,15 +51,19 @@ function FileList({
 
     const allowedExtensions = FILE_CATEGORIES[activeCategory] || [];
 
+    // Calculate numbers BEFORE filtering. Therefore a file keeps the same
+    // number in every category and in the AI assistant's complete library list.
+    const fileNumberById = new Map(
+        files.map((file, index) => [String(file.id), index + 1])
+    );
+
     const filteredFiles = files.filter((file) => {
         if (activeCategory === 'All Files') return true;
-
         return allowedExtensions.includes(getFileExtension(file));
     });
 
     const handleCategoryChange = (event) => {
         const value = event.target.value;
-
         if (onCategoryChange) {
             onCategoryChange(value);
         } else {
@@ -70,7 +73,6 @@ function FileList({
 
     return (
         <section className="files-section">
-
             <div className="file-toolbar">
                 <div className="file-toolbar-info">
                     <h3>
@@ -78,15 +80,11 @@ function FileList({
                             ? 'All Uploaded Files'
                             : activeCategory}
                     </h3>
-
-                    <p>
-                        Showing {filteredFiles.length} of {files.length} files
-                    </p>
+                    <p>Showing {filteredFiles.length} of {files.length} files</p>
                 </div>
 
                 <div className="file-filter">
                     <label htmlFor="file-category">File format</label>
-
                     <select
                         id="file-category"
                         value={activeCategory}
@@ -102,39 +100,65 @@ function FileList({
             </div>
 
             {filteredFiles.length > 0 ? (
-                filteredFiles.map((file) => (
-                    <div
-                        key={file.id}
-                        className={`selectable-file ${
-                            selectedFile?.id === file.id ? 'selected' : ''
-                        }`}
-                        onClick={() => onSelectFile(file)}
-                    >
-                        <FileDetails
-                            file={file}
-                            onUpdateSuccess={onUpdateSuccess}
-                        />
-                    </div>
-                ))
+                filteredFiles.map((file) => {
+                    const displayNumber = fileNumberById.get(String(file.id));
+
+                    return (
+                        <div
+                            key={file.id}
+                            className={`selectable-file ${
+                                String(selectedFile?.id) === String(file.id) ? 'selected' : ''
+                            }`}
+                            onClick={() => onSelectFile?.(file)}
+                        >
+                            <div
+                                className="file-library-number"
+                                title={`File ${displayNumber} in your library`}
+                                style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    minWidth: '30px',
+                                    height: '30px',
+                                    margin: '8px 10px 8px 0',
+                                    padding: '0 8px',
+                                    borderRadius: '8px',
+                                    background: '#eef2ff',
+                                    color: '#3730a3',
+                                    fontWeight: 700,
+                                    fontSize: '13px',
+                                    verticalAlign: 'middle'
+                                }}
+                            >
+                                {displayNumber}
+                            </div>
+
+                            <FileDetails
+                                file={file}
+                                displayNumber={displayNumber}
+                                onUpdateSuccess={onUpdateSuccess}
+                            />
+                        </div>
+                    );
+                })
             ) : (
                 <div className="empty-files-state">
                     <h3>No files found</h3>
-                    <p>
-                        There are no files in this category yet.
-                    </p>
-
+                    <p>There are no files in this category yet.</p>
                     <button
-                        onClick={() =>
-                            onCategoryChange
-                                ? onCategoryChange('All Files')
-                                : setLocalCategory('All Files')
-                        }
+                        type="button"
+                        onClick={() => {
+                            if (onCategoryChange) {
+                                onCategoryChange('All Files');
+                            } else {
+                                setLocalCategory('All Files');
+                            }
+                        }}
                     >
                         View all files
                     </button>
                 </div>
             )}
-
         </section>
     );
 }

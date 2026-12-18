@@ -1,4 +1,6 @@
 
+import './Categories.css';
+
 const CATEGORIES = [
     {
         name: 'PDF Documents',
